@@ -614,6 +614,171 @@ static int string_contains_bytes(const char* hay, int hay_len, const char* needl
     return 0;
 }
 
+static int string_starts_with_bytes(const char* s, int s_len, const char* prefix, int p_len) {
+    if (p_len <= 0) return 1;
+    if (!s || !prefix || s_len < p_len) return 0;
+    return memcmp(s, prefix, (size_t)p_len) == 0;
+}
+
+static int string_ends_with_bytes(const char* s, int s_len, const char* suffix, int suf_len) {
+    if (suf_len <= 0) return 1;
+    if (!s || !suffix || s_len < suf_len) return 0;
+    return memcmp(s + (s_len - suf_len), suffix, (size_t)suf_len) == 0;
+}
+
+static NovaValue string_replace_val(const char* src, int src_len,
+                                   const char* old_s, int old_len,
+                                   const char* new_s, int new_len) {
+    const char* s = src ? src : "";
+    if (old_len <= 0) {
+        return val_string_n(s, src_len);
+    }
+
+    int count = 0;
+    for (int i = 0; i <= src_len - old_len;) {
+        if (memcmp(s + i, old_s ? old_s : "", (size_t)old_len) == 0) {
+            count++;
+            i += old_len;
+        } else {
+            i++;
+        }
+    }
+
+    if (count == 0) {
+        return val_string_n(s, src_len);
+    }
+
+    long out_len_long = (long)src_len + (long)count * ((long)new_len - (long)old_len);
+    if (out_len_long < 0 || out_len_long > INT_MAX) {
+        return val_none();
+    }
+    int out_len = (int)out_len_long;
+    char* buf = (char*)malloc((size_t)out_len + 1);
+    if (!buf) {
+        return val_none();
+    }
+
+    int w = 0;
+    for (int i = 0; i < src_len;) {
+        if (i <= src_len - old_len && memcmp(s + i, old_s ? old_s : "", (size_t)old_len) == 0) {
+            if (new_len > 0 && new_s) {
+                memcpy(buf + w, new_s, (size_t)new_len);
+                w += new_len;
+            }
+            i += old_len;
+        } else {
+            buf[w++] = s[i++];
+        }
+    }
+    buf[w] = '\0';
+
+    NovaValue out;
+    memset(&out, 0, sizeof(out));
+    out.kind = VAL_STRING;
+    out.as.string_val.chars = buf;
+    out.as.string_val.length = w;
+    return out;
+}
+
+static char* value_to_cstr_alloc(NovaValue v, int* out_len) {
+    char tmp[128];
+    if (v.kind == VAL_STRING) {
+        int len = v.as.string_val.length;
+        char* s = dup_n(v.as.string_val.chars, len);
+        if (s && out_len) *out_len = len;
+        return s;
+    }
+    if (v.kind == VAL_NUMBER) {
+        if (fabs(v.as.number_val - trunc(v.as.number_val)) < 1e-12) {
+            snprintf(tmp, sizeof(tmp), "%.0f", v.as.number_val);
+        } else {
+            snprintf(tmp, sizeof(tmp), "%g", v.as.number_val);
+        }
+        int len = (int)strlen(tmp);
+        char* s = dup_n(tmp, len);
+        if (s && out_len) *out_len = len;
+        return s;
+    }
+    if (v.kind == VAL_BOOL) {
+        const char* b = v.as.bool_val ? "True" : "False";
+        int len = (int)strlen(b);
+        char* s = dup_n(b, len);
+        if (s && out_len) *out_len = len;
+        return s;
+    }
+    if (v.kind == VAL_NONE) {
+        int len = 4;
+        char* s = dup_n("None", len);
+        if (s && out_len) *out_len = len;
+        return s;
+    }
+    return NULL;
+}
+
+static NovaValue list_join_val(const NovaList* list, const char* sep, int sep_len) {
+    if (!list || list->ref_count <= 0) return val_none();
+    if (list->count == 0) return val_string_n("", 0);
+
+    int n = list->count;
+    char** pieces = (char**)calloc((size_t)n, sizeof(char*));
+    int* piece_lens = (int*)calloc((size_t)n, sizeof(int));
+    if (!pieces || !piece_lens) {
+        free(pieces);
+        free(piece_lens);
+        return val_none();
+    }
+
+    long total = 0;
+    int ok = 1;
+    for (int i = 0; i < n; i++) {
+        int plen = 0;
+        char* p = value_to_cstr_alloc(list->items[i], &plen);
+        if (!p) {
+            ok = 0;
+            break;
+        }
+        pieces[i] = p;
+        piece_lens[i] = plen;
+        total += plen;
+        if (i > 0 && sep_len > 0) {
+            total += sep_len;
+        }
+        if (total > INT_MAX) {
+            ok = 0;
+            break;
+        }
+    }
+
+    NovaValue res = val_none();
+    if (ok) {
+        char* buf = (char*)malloc((size_t)total + 1);
+        if (buf) {
+            int pos = 0;
+            for (int i = 0; i < n; i++) {
+                if (i > 0 && sep_len > 0 && sep) {
+                    memcpy(buf + pos, sep, (size_t)sep_len);
+                    pos += sep_len;
+                }
+                if (piece_lens[i] > 0) {
+                    memcpy(buf + pos, pieces[i], (size_t)piece_lens[i]);
+                    pos += piece_lens[i];
+                }
+            }
+            buf[pos] = '\0';
+            res.kind = VAL_STRING;
+            res.as.string_val.chars = buf;
+            res.as.string_val.length = pos;
+        }
+    }
+
+    for (int i = 0; i < n; i++) {
+        free(pieces[i]);
+    }
+    free(pieces);
+    free(piece_lens);
+    return res;
+}
+
 static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr) {
     NovaTokenType op = expr->as.binary.op;
 
@@ -1209,6 +1374,157 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             }
         }
         nova_free_value(&sep);
+        nova_free_value(&target);
+        return res;
+    }
+
+    /* Built-in: replace(str, old, new) */
+    if (expr->as.call.callee->kind == EXPR_VAR &&
+        expr->as.call.callee->as.ident.length == 7 &&
+        strncmp(expr->as.call.callee->as.ident.start, "replace", 7) == 0) {
+        if (expr->as.call.arg_count != 3) {
+            runtime_error(eval, expr->line, "replace() takes 3 arguments");
+            return val_none();
+        }
+        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        if (eval->had_error) {
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue old_v = eval_expr(eval, env, expr->as.call.args[1]);
+        if (eval->had_error) {
+            nova_free_value(&old_v);
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue new_v = eval_expr(eval, env, expr->as.call.args[2]);
+        if (eval->had_error) {
+            nova_free_value(&new_v);
+            nova_free_value(&old_v);
+            nova_free_value(&target);
+            return val_none();
+        }
+
+        NovaValue res = val_none();
+        if (target.kind != VAL_STRING || old_v.kind != VAL_STRING || new_v.kind != VAL_STRING) {
+            runtime_error(eval, expr->line, "replace() requires three strings");
+        } else {
+            res = string_replace_val(
+                target.as.string_val.chars, target.as.string_val.length,
+                old_v.as.string_val.chars, old_v.as.string_val.length,
+                new_v.as.string_val.chars, new_v.as.string_val.length);
+            if (res.kind != VAL_STRING) {
+                runtime_error(eval, expr->line, "Out of memory replacing substring");
+            }
+        }
+
+        nova_free_value(&new_v);
+        nova_free_value(&old_v);
+        nova_free_value(&target);
+        return res;
+    }
+
+    /* Built-in: join(list, sep) */
+    if (expr->as.call.callee->kind == EXPR_VAR &&
+        expr->as.call.callee->as.ident.length == 4 &&
+        strncmp(expr->as.call.callee->as.ident.start, "join", 4) == 0) {
+        if (expr->as.call.arg_count != 2) {
+            runtime_error(eval, expr->line, "join() takes 2 arguments");
+            return val_none();
+        }
+        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        if (eval->had_error) {
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue sep = eval_expr(eval, env, expr->as.call.args[1]);
+        if (eval->had_error) {
+            nova_free_value(&sep);
+            nova_free_value(&target);
+            return val_none();
+        }
+
+        NovaValue res = val_none();
+        if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
+            runtime_error(eval, expr->line, "join() first argument must be a list");
+        } else if (sep.kind != VAL_STRING) {
+            runtime_error(eval, expr->line, "join() separator must be a string");
+        } else {
+            res = list_join_val(target.as.list_val, sep.as.string_val.chars, sep.as.string_val.length);
+            if (res.kind != VAL_STRING) {
+                runtime_error(eval, expr->line, "join() failed (unsupported item type or out of memory)");
+            }
+        }
+
+        nova_free_value(&sep);
+        nova_free_value(&target);
+        return res;
+    }
+
+    /* Built-in: starts_with(str, prefix) */
+    if (expr->as.call.callee->kind == EXPR_VAR &&
+        expr->as.call.callee->as.ident.length == 11 &&
+        strncmp(expr->as.call.callee->as.ident.start, "starts_with", 11) == 0) {
+        if (expr->as.call.arg_count != 2) {
+            runtime_error(eval, expr->line, "starts_with() takes 2 arguments");
+            return val_none();
+        }
+        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        if (eval->had_error) {
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue part = eval_expr(eval, env, expr->as.call.args[1]);
+        if (eval->had_error) {
+            nova_free_value(&part);
+            nova_free_value(&target);
+            return val_none();
+        }
+
+        NovaValue res = val_none();
+        if (target.kind != VAL_STRING || part.kind != VAL_STRING) {
+            runtime_error(eval, expr->line, "starts_with() requires two strings");
+        } else {
+            res = val_bool(string_starts_with_bytes(
+                target.as.string_val.chars, target.as.string_val.length,
+                part.as.string_val.chars, part.as.string_val.length));
+        }
+
+        nova_free_value(&part);
+        nova_free_value(&target);
+        return res;
+    }
+
+    /* Built-in: ends_with(str, suffix) */
+    if (expr->as.call.callee->kind == EXPR_VAR &&
+        expr->as.call.callee->as.ident.length == 9 &&
+        strncmp(expr->as.call.callee->as.ident.start, "ends_with", 9) == 0) {
+        if (expr->as.call.arg_count != 2) {
+            runtime_error(eval, expr->line, "ends_with() takes 2 arguments");
+            return val_none();
+        }
+        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        if (eval->had_error) {
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue part = eval_expr(eval, env, expr->as.call.args[1]);
+        if (eval->had_error) {
+            nova_free_value(&part);
+            nova_free_value(&target);
+            return val_none();
+        }
+
+        NovaValue res = val_none();
+        if (target.kind != VAL_STRING || part.kind != VAL_STRING) {
+            runtime_error(eval, expr->line, "ends_with() requires two strings");
+        } else {
+            res = val_bool(string_ends_with_bytes(
+                target.as.string_val.chars, target.as.string_val.length,
+                part.as.string_val.chars, part.as.string_val.length));
+        }
+
+        nova_free_value(&part);
         nova_free_value(&target);
         return res;
     }
