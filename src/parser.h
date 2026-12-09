@@ -13,7 +13,8 @@ typedef enum {
     EXPR_INDEX,
     EXPR_UNARY,
     EXPR_BINARY,
-    EXPR_CALL
+    EXPR_CALL,
+    EXPR_TERNARY
 } NovaExprKind;
 
 typedef struct NovaExpr NovaExpr;
@@ -57,6 +58,11 @@ struct NovaExpr {
             int arg_count;
             int arg_capacity;
         } call;
+        struct {
+            NovaExpr* cond;
+            NovaExpr* then_expr;
+            NovaExpr* else_expr;
+        } ternary;
     } as;
 };
 

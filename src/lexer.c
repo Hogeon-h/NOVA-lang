@@ -11,7 +11,7 @@ static char peek(const NovaLexer* lexer) {
 }
 
 static char peek_next(const NovaLexer* lexer) {
-    if (is_at_end(lexer)) {
+    if (is_at_end(lexer) || lexer->source[lexer->current + 1] == '\0') {
         return '\0';
     }
     return lexer->source[lexer->current + 1];
@@ -116,15 +116,19 @@ static NovaTokenType identifier_type(const char* start, int length) {
     return TOK_IDENT;
 }
 
+static void skip_comment_to_eol(NovaLexer* lexer) {
+    while (!is_at_end(lexer) && peek(lexer) != '\n') {
+        advance(lexer);
+    }
+}
+
 static void skip_horizontal_whitespace_and_comments(NovaLexer* lexer) {
     for (;;) {
         char c = peek(lexer);
         if (c == ' ' || c == '\t' || c == '\r') {
             advance(lexer);
         } else if (c == '#') {
-            while (!is_at_end(lexer) && peek(lexer) != '\n') {
-                advance(lexer);
-            }
+            skip_comment_to_eol(lexer);
         } else {
             break;
         }
@@ -161,9 +165,7 @@ static int handle_line_start(NovaLexer* lexer, NovaToken* out_token) {
 
         /* 빈 줄이나 주석만 있는 줄은 들여쓰기 깊이를 바꾸지 않고 건너뛴다. */
         if (peek(lexer) == '#') {
-            while (!is_at_end(lexer) && peek(lexer) != '\n') {
-                advance(lexer);
-            }
+            skip_comment_to_eol(lexer);
         }
 
         if (peek(lexer) == '\n') {

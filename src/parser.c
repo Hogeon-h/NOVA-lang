@@ -253,6 +253,7 @@ static void program_add_stmt(NovaParser* parser, NovaProgram* prog, NovaStmt* st
 /* --- Expression Parsing (Precedence: lowest -> highest) --- */
 
 static NovaExpr* parse_expr(NovaParser* parser);
+static NovaExpr* parse_ternary(NovaParser* parser);
 static NovaExpr* parse_or(NovaParser* parser);
 static NovaExpr* parse_and(NovaParser* parser);
 static NovaExpr* parse_comparison(NovaParser* parser);
@@ -264,7 +265,58 @@ static NovaExpr* parse_call(NovaParser* parser);
 static NovaExpr* parse_primary(NovaParser* parser);
 
 static NovaExpr* parse_expr(NovaParser* parser) {
-    return parse_or(parser);
+    return parse_ternary(parser);
+}
+
+static NovaExpr* parse_ternary(NovaParser* parser) {
+    NovaExpr* then_expr = parse_or(parser);
+    if (!then_expr || parser->had_error) {
+        free_expr(then_expr);
+        return NULL;
+    }
+
+    if (check(parser, TOK_IF)) {
+        int line = parser->current.line;
+        advance_tok(parser);
+
+        NovaExpr* cond = parse_or(parser);
+        if (!cond || parser->had_error) {
+            free_expr(then_expr);
+            free_expr(cond);
+            return NULL;
+        }
+
+        if (!check(parser, TOK_ELSE)) {
+            error_at(parser, &parser->current, "Expected 'else' in conditional expression");
+            free_expr(then_expr);
+            free_expr(cond);
+            return NULL;
+        }
+        advance_tok(parser);
+
+        NovaExpr* else_expr = parse_ternary(parser);
+        if (!else_expr || parser->had_error) {
+            free_expr(then_expr);
+            free_expr(cond);
+            free_expr(else_expr);
+            return NULL;
+        }
+
+        NovaExpr* node = new_expr(EXPR_TERNARY, line);
+        if (!node) {
+            parser->had_error = 1;
+            free_expr(then_expr);
+            free_expr(cond);
+            free_expr(else_expr);
+            return NULL;
+        }
+        node->as.ternary.cond = cond;
+        node->as.ternary.then_expr = then_expr;
+        node->as.ternary.else_expr = else_expr;
+        return node;
+    }
+
+    return then_expr;
 }
 
 static NovaExpr* parse_or(NovaParser* parser) {
@@ -758,6 +810,7 @@ static NovaStmt* parse_for_stmt(NovaParser* parser) {
 
     consume(parser, TOK_IN, "Expected 'in' after loop variable");
     if (parser->had_error) return NULL;
+
     NovaExpr* iterable = parse_expr(parser);
     if (!iterable || parser->had_error) {
         free_expr(iterable);
@@ -769,6 +822,7 @@ static NovaStmt* parse_for_stmt(NovaParser* parser) {
         free_expr(iterable);
         return NULL;
     }
+
     NovaStmt* body = parse_indented_block(parser);
     if (!body || parser->had_error) {
         free_expr(iterable);
@@ -1147,6 +1201,15 @@ static void print_expr(const NovaExpr* expr) {
             }
             printf(")");
             break;
+        case EXPR_TERNARY:
+            printf("(");
+            print_expr(expr->as.ternary.then_expr);
+            printf(" if ");
+            print_expr(expr->as.ternary.cond);
+            printf(" else ");
+            print_expr(expr->as.ternary.else_expr);
+            printf(")");
+            break;
     }
 }
 
@@ -1260,6 +1323,9 @@ static void free_expr(NovaExpr* expr) {
                 free_expr(expr->as.list_literal.items[i]);
             }
             free(expr->as.list_literal.items);
+            expr->as.list_literal.items = NULL;
+            expr->as.list_literal.count = 0;
+            expr->as.list_literal.capacity = 0;
             break;
         case EXPR_INDEX:
             free_expr(expr->as.index.target);
@@ -1278,6 +1344,14 @@ static void free_expr(NovaExpr* expr) {
                 free_expr(expr->as.call.args[i]);
             }
             free(expr->as.call.args);
+            expr->as.call.args = NULL;
+            expr->as.call.arg_count = 0;
+            expr->as.call.arg_capacity = 0;
+            break;
+        case EXPR_TERNARY:
+            free_expr(expr->as.ternary.cond);
+            free_expr(expr->as.ternary.then_expr);
+            free_expr(expr->as.ternary.else_expr);
             break;
         default:
             break;

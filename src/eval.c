@@ -125,6 +125,9 @@ static int compare_sortable_values(NovaValue a, NovaValue b, int* out_cmp) {
         return 0;
     }
     if (a.kind == VAL_NUMBER) {
+        if (isnan(a.as.number_val) || isnan(b.as.number_val)) {
+            return 0;
+        }
         if (a.as.number_val < b.as.number_val) *out_cmp = -1;
         else if (a.as.number_val > b.as.number_val) *out_cmp = 1;
         else *out_cmp = 0;
@@ -150,10 +153,13 @@ static int compare_sortable_values(NovaValue a, NovaValue b, int* out_cmp) {
 static int list_sort_in_place(NovaList* list) {
     if (!list || list->ref_count <= 0) return 0;
     if (list->count <= 1) {
-        if (list->count == 1 &&
-            list->items[0].kind != VAL_NUMBER &&
-            list->items[0].kind != VAL_STRING) {
-            return 0;
+        if (list->count == 1) {
+            if (list->items[0].kind != VAL_NUMBER && list->items[0].kind != VAL_STRING) {
+                return 0;
+            }
+            if (list->items[0].kind == VAL_NUMBER && isnan(list->items[0].as.number_val)) {
+                return 0;
+            }
         }
         return 1;
     }
@@ -163,6 +169,9 @@ static int list_sort_in_place(NovaList* list) {
             return 0;
         }
         if (list->items[i].kind != list->items[0].kind) {
+            return 0;
+        }
+        if (list->items[i].kind == VAL_NUMBER && isnan(list->items[i].as.number_val)) {
             return 0;
         }
     }
@@ -212,6 +221,9 @@ static NovaList* list_sorted_new(const NovaList* src, int* out_ok) {
 }
 
 static int resolve_index(long n, double raw_idx, long* out_idx) {
+    if (!isfinite(raw_idx)) {
+        return 0;
+    }
     long idx = (long)trunc(raw_idx);
     if (fabs(raw_idx - (double)idx) >= 1e-12) {
         return 0;
@@ -233,7 +245,7 @@ static int is_truthy(NovaValue v) {
         case VAL_BOOL:
             return v.as.bool_val != 0;
         case VAL_NUMBER:
-            return v.as.number_val != 0.0;
+            return !isnan(v.as.number_val) && v.as.number_val != 0.0;
         case VAL_STRING:
             return v.as.string_val.length > 0;
         case VAL_LIST:
@@ -254,8 +266,10 @@ static void print_value_inner(NovaValue val, int in_list) {
             printf("%s", val.as.bool_val ? "True" : "False");
             break;
         case VAL_NUMBER:
-            if (fabs(val.as.number_val - trunc(val.as.number_val)) < 1e-12) {
-                printf("%.0f", val.as.number_val);
+            if (isfinite(val.as.number_val) &&
+                fabs(val.as.number_val - trunc(val.as.number_val)) < 1e-12) {
+                double norm = (val.as.number_val == 0.0) ? 0.0 : val.as.number_val;
+                printf("%.0f", norm);
             } else {
                 printf("%g", val.as.number_val);
             }
@@ -321,13 +335,17 @@ static void env_set_local(NovaEnv* env, const char* name, int len, NovaValue val
             next_cap = env->capacity * 2;
         }
         char** next_names = (char**)realloc(env->names, sizeof(char*) * (size_t)next_cap);
-        NovaValue* next_vals = (NovaValue*)realloc(env->values, sizeof(NovaValue) * (size_t)next_cap);
-        if (!next_names || !next_vals) {
-            free(next_names ? next_names : NULL);
+        if (!next_names) {
             nova_free_value(&copied);
             return;
         }
         env->names = next_names;
+
+        NovaValue* next_vals = (NovaValue*)realloc(env->values, sizeof(NovaValue) * (size_t)next_cap);
+        if (!next_vals) {
+            nova_free_value(&copied);
+            return;
+        }
         env->values = next_vals;
         env->capacity = next_cap;
     }
@@ -366,6 +384,7 @@ static int values_equal(NovaValue a, NovaValue b) {
             (a.kind == VAL_BOOL && b.kind == VAL_NUMBER)) {
             double na = (a.kind == VAL_NUMBER) ? a.as.number_val : (a.as.bool_val ? 1.0 : 0.0);
             double nb = (b.kind == VAL_NUMBER) ? b.as.number_val : (b.as.bool_val ? 1.0 : 0.0);
+            if (isnan(na) || isnan(nb)) return 0;
             return na == nb;
         }
         return 0;
@@ -376,6 +395,7 @@ static int values_equal(NovaValue a, NovaValue b) {
         case VAL_BOOL:
             return a.as.bool_val == b.as.bool_val;
         case VAL_NUMBER:
+            if (isnan(a.as.number_val) || isnan(b.as.number_val)) return 0;
             return a.as.number_val == b.as.number_val;
         case VAL_STRING:
             return a.as.string_val.length == b.as.string_val.length &&
@@ -548,6 +568,7 @@ static NovaValue string_repeat_val(const char* chars, int len, long count) {
 }
 
 static int parse_nonneg_int_count(double raw, long* out_cnt) {
+    if (!isfinite(raw)) return 0;
     long cnt = (long)trunc(raw);
     if (fabs(raw - (double)cnt) >= 1e-12 || cnt < 0) {
         return 0;
@@ -767,8 +788,10 @@ static char* value_to_cstr_alloc(NovaValue v, int* out_len) {
         return s;
     }
     if (v.kind == VAL_NUMBER) {
-        if (fabs(v.as.number_val - trunc(v.as.number_val)) < 1e-12) {
-            snprintf(tmp, sizeof(tmp), "%.0f", v.as.number_val);
+        if (isfinite(v.as.number_val) &&
+            fabs(v.as.number_val - trunc(v.as.number_val)) < 1e-12) {
+            double norm = (v.as.number_val == 0.0) ? 0.0 : v.as.number_val;
+            snprintf(tmp, sizeof(tmp), "%.0f", norm);
         } else {
             snprintf(tmp, sizeof(tmp), "%g", v.as.number_val);
         }
@@ -928,7 +951,9 @@ static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* 
         if (left.kind == VAL_NUMBER && right.kind == VAL_NUMBER) {
             double a = left.as.number_val;
             double b = right.as.number_val;
-            if (op == TOK_LT) res = nova_val_bool(a < b);
+            if (isnan(a) || isnan(b)) {
+                res = nova_val_bool(0);
+            } else if (op == TOK_LT) res = nova_val_bool(a < b);
             else if (op == TOK_LTE) res = nova_val_bool(a <= b);
             else if (op == TOK_GT) res = nova_val_bool(a > b);
             else res = nova_val_bool(a >= b);
@@ -1774,7 +1799,7 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             double raw = idx_val.as.number_val;
             long idx = (long)trunc(raw);
             NovaList* list = target.as.list_val;
-            if (fabs(raw - (double)idx) >= 1e-12 || idx < 0 || idx > list->count) {
+            if (!isfinite(raw) || fabs(raw - (double)idx) >= 1e-12 || idx < 0 || idx > list->count) {
                 runtime_error(eval, expr->line, "insert() index out of range");
             } else {
                 const NovaExpr* arg0 = expr->as.call.args[0];
@@ -1930,12 +1955,12 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
         } else {
             double s_raw = start_val.as.number_val;
             long s_idx = (long)trunc(s_raw);
-            int valid = fabs(s_raw - (double)s_idx) < 1e-12;
+            int valid = isfinite(s_raw) && fabs(s_raw - (double)s_idx) < 1e-12;
             long e_idx = 0;
             if (valid && argc == 3) {
                 double e_raw = end_val.as.number_val;
                 e_idx = (long)trunc(e_raw);
-                valid = fabs(e_raw - (double)e_idx) < 1e-12;
+                valid = isfinite(e_raw) && fabs(e_raw - (double)e_idx) < 1e-12;
             }
 
             if (!valid) {
@@ -2221,7 +2246,7 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
 
         int invalid_type = 0;
         for (int i = 0; i < argc; i++) {
-            if (raw_args[i].kind != VAL_NUMBER) {
+            if (raw_args[i].kind != VAL_NUMBER || !isfinite(raw_args[i].as.number_val)) {
                 invalid_type = 1;
                 break;
             }
@@ -2231,7 +2256,7 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             for (int i = 0; i < argc; i++) {
                 nova_free_value(&raw_args[i]);
             }
-            runtime_error(eval, expr->line, "range() arguments must be numbers");
+            runtime_error(eval, expr->line, "range() arguments must be finite numbers");
             return nova_val_none();
         }
 
@@ -2270,7 +2295,7 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
         }
 
         if (step > 0) {
-            for (long cur = start; cur < stop; cur += step) {
+            for (long cur = start; cur < stop;) {
                 NovaValue item = nova_val_number((double)cur);
                 if (!nova_list_append(list, item)) {
                     nova_free_value(&item);
@@ -2280,9 +2305,10 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
                 }
                 nova_free_value(&item);
                 if (cur > LONG_MAX - step) break;
+                cur += step;
             }
         } else {
-            for (long cur = start; cur > stop; cur += step) {
+            for (long cur = start; cur > stop;) {
                 NovaValue item = nova_val_number((double)cur);
                 if (!nova_list_append(list, item)) {
                     nova_free_value(&item);
@@ -2292,6 +2318,7 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
                 }
                 nova_free_value(&item);
                 if (cur < LONG_MIN - step) break;
+                cur += step;
             }
         }
 
@@ -2489,6 +2516,20 @@ static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             return eval_binary(eval, env, expr);
         case EXPR_CALL:
             return eval_call(eval, env, expr);
+        case EXPR_TERNARY: {
+            NovaValue cond = eval_expr(eval, env, expr->as.ternary.cond);
+            if (eval->had_error) {
+                nova_free_value(&cond);
+                return nova_val_none();
+            }
+            int take_then = is_truthy(cond);
+            nova_free_value(&cond);
+
+            if (take_then) {
+                return eval_expr(eval, env, expr->as.ternary.then_expr);
+            }
+            return eval_expr(eval, env, expr->as.ternary.else_expr);
+        }
     }
 
     return nova_val_none();
