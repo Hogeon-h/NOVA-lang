@@ -1,6 +1,11 @@
 #include "nova_host.h"
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
+
+#define NOVA_MAX_SOURCE_BYTES (64L * 1024L * 1024L)
 
 typedef struct {
     int spawned_count;
@@ -30,6 +35,12 @@ static NovaValue native_spawn_enemy(NovaEvaluator* eval, int argc, const NovaVal
 }
 
 static char* read_file_all(const char* path) {
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "Error: '%s' is a directory\n", path);
+        return NULL;
+    }
+
     FILE* fp = fopen(path, "rb");
     if (!fp) {
         fprintf(stderr, "Error: Could not open file '%s'\n", path);
@@ -48,9 +59,15 @@ static char* read_file_all(const char* path) {
         fclose(fp);
         return NULL;
     }
+    if (size > NOVA_MAX_SOURCE_BYTES || (unsigned long)size >= (unsigned long)SIZE_MAX) {
+        fprintf(stderr, "Error: File '%s' exceeds maximum allowed size\n", path);
+        fclose(fp);
+        return NULL;
+    }
     rewind(fp);
 
-    char* buffer = (char*)malloc((size_t)size + 1);
+    size_t alloc_size = (size_t)size + 1;
+    char* buffer = (char*)malloc(alloc_size);
     if (!buffer) {
         fprintf(stderr, "Error: Out of memory while reading '%s'\n", path);
         fclose(fp);
@@ -66,7 +83,7 @@ static char* read_file_all(const char* path) {
         return NULL;
     }
 
-    buffer[size] = '\0';
+    buffer[(size_t)size] = '\0';
     return buffer;
 }
 

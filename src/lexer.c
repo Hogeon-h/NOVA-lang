@@ -139,13 +139,17 @@ static void skip_horizontal_whitespace_and_comments(NovaLexer* lexer) {
 static int handle_line_start(NovaLexer* lexer, NovaToken* out_token) {
     while (!is_at_end(lexer)) {
         int spaces = 0;
+        int saw_space = 0;
+        int saw_tab = 0;
         const char* line_start = lexer->source + lexer->current;
         int line_num = lexer->line;
 
         while (!is_at_end(lexer) && (peek(lexer) == ' ' || peek(lexer) == '\t')) {
             if (peek(lexer) == '\t') {
+                saw_tab = 1;
                 spaces += 4;
             } else {
+                saw_space = 1;
                 spaces += 1;
             }
             advance(lexer);
@@ -173,8 +177,14 @@ static int handle_line_start(NovaLexer* lexer, NovaToken* out_token) {
             return 0;
         }
 
-        int current_indent = lexer->indent_stack[lexer->indent_top];
         lexer->at_line_start = 0;
+
+        if (saw_space && saw_tab) {
+            *out_token = error_token("Invalid mixed indentation", line_num);
+            return 1;
+        }
+
+        int current_indent = lexer->indent_stack[lexer->indent_top];
 
         if (spaces > current_indent) {
             if (lexer->indent_top + 1 >= NOVA_MAX_INDENT_DEPTH) {
@@ -228,14 +238,16 @@ static NovaToken scan_number(NovaLexer* lexer, const char* start, int line) {
 
 static NovaToken scan_string(NovaLexer* lexer, const char* start, int line) {
     while (!is_at_end(lexer) && peek(lexer) != '"') {
-        if (peek(lexer) == '\n') {
-            lexer->line++;
-        }
         if (peek(lexer) == '\\' && peek_next(lexer) != '\0') {
             advance(lexer);
             if (peek(lexer) == '\n') {
                 lexer->line++;
             }
+            advance(lexer);
+            continue;
+        }
+        if (peek(lexer) == '\n') {
+            lexer->line++;
         }
         advance(lexer);
     }

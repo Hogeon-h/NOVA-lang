@@ -5,7 +5,7 @@ SRCS    := $(wildcard src/*.c)
 TARGET  := nova
 ASAN_BIN:= nova_asan
 
-.PHONY: all asan clean
+.PHONY: all asan test clean
 
 all: $(TARGET)
 
@@ -14,6 +14,25 @@ $(TARGET): $(SRCS)
 
 asan: $(SRCS)
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -g $(SRCS) $(LDFLAGS) -o $(ASAN_BIN)
+
+test: asan
+	@set -e
+	@TMP_DIR=$$(mktemp -d); \
+	trap 'rm -rf "$$TMP_DIR"' EXIT; \
+	printf 'x = [1, 2, 3]\nif x[1] == 2:\n    print("ok_test")\n' > "$$TMP_DIR/ok.nova"; \
+	./$(ASAN_BIN) "$$TMP_DIR/ok.nova" > "$$TMP_DIR/ok.out" 2> "$$TMP_DIR/ok.err" || { echo "[FAIL] ok.nova failed"; cat "$$TMP_DIR/ok.err"; exit 1; }; \
+	grep -q "ok_test" "$$TMP_DIR/ok.out" || { echo "[FAIL] ok.out mismatch:"; cat "$$TMP_DIR/ok.out"; exit 1; }; \
+	printf 'bad = [1, 2\ny = 10\nprint(y)\n' > "$$TMP_DIR/parse_err.nova"; \
+	if ./$(ASAN_BIN) "$$TMP_DIR/parse_err.nova" > "$$TMP_DIR/parse_err.out" 2> "$$TMP_DIR/parse_err.log"; then \
+		echo "[FAIL] expected non-zero on parse_err"; exit 1; \
+	fi; \
+	grep -q "Parse error" "$$TMP_DIR/parse_err.log" || { echo "[FAIL] missing Parse error:"; cat "$$TMP_DIR/parse_err.log"; exit 1; }; \
+	printf 'if True:\n    \tx = 1\n' > "$$TMP_DIR/mixed_indent.nova"; \
+	if ./$(ASAN_BIN) "$$TMP_DIR/mixed_indent.nova" > "$$TMP_DIR/indent.out" 2> "$$TMP_DIR/indent.log"; then \
+		echo "[FAIL] expected non-zero on mixed_indent"; exit 1; \
+	fi; \
+	grep -q "Invalid mixed indentation" "$$TMP_DIR/indent.log" || { echo "[FAIL] missing Invalid mixed indentation:"; cat "$$TMP_DIR/indent.log"; exit 1; }; \
+	echo "All tests passed under ASan/UBSan/LSan!"
 
 clean:
 	rm -f $(TARGET) $(ASAN_BIN)
