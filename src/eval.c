@@ -503,6 +503,21 @@ static NovaList* list_reverse_new(const NovaList* src) {
     return out;
 }
 
+static NovaList* list_unique_new(const NovaList* src) {
+    if (!src || src->ref_count <= 0) return NULL;
+    NovaList* out = list_new(src->count > 0 ? src->count : 0);
+    if (!out) return NULL;
+    for (int i = 0; i < src->count; i++) {
+        if (!list_contains_value(out, src->items[i])) {
+            if (!list_append(out, src->items[i])) {
+                list_release(out);
+                return NULL;
+            }
+        }
+    }
+    return out;
+}
+
 static NovaValue string_reverse_val(const char* chars, int len) {
     if (!chars || len <= 0) {
         return val_string_n("", 0);
@@ -1198,6 +1213,74 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             }
         } else {
             runtime_error(eval, expr->line, "reverse() requires a list or string");
+        }
+        nova_free_value(&target);
+        return res;
+    }
+
+    /* Built-in: unique(list) */
+    if (expr->as.call.callee->kind == EXPR_VAR &&
+        expr->as.call.callee->as.ident.length == 6 &&
+        strncmp(expr->as.call.callee->as.ident.start, "unique", 6) == 0) {
+        if (expr->as.call.arg_count != 1) {
+            runtime_error(eval, expr->line, "unique() takes 1 argument");
+            return val_none();
+        }
+        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        if (eval->had_error) {
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue res = val_none();
+        if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
+            runtime_error(eval, expr->line, "unique() requires a list");
+        } else {
+            NovaList* uniq = list_unique_new(target.as.list_val);
+            if (!uniq) {
+                runtime_error(eval, expr->line, "Out of memory creating unique list");
+            } else {
+                res = val_list_take(uniq);
+            }
+        }
+        nova_free_value(&target);
+        return res;
+    }
+
+    /* Built-in: abs(n) / floor(n) / ceil(n) / round(n) */
+    if (expr->as.call.callee->kind == EXPR_VAR &&
+        ((expr->as.call.callee->as.ident.length == 3 &&
+          strncmp(expr->as.call.callee->as.ident.start, "abs", 3) == 0) ||
+         (expr->as.call.callee->as.ident.length == 5 &&
+          (strncmp(expr->as.call.callee->as.ident.start, "floor", 5) == 0 ||
+           strncmp(expr->as.call.callee->as.ident.start, "ceil", 4) == 0 ||
+           strncmp(expr->as.call.callee->as.ident.start, "round", 5) == 0)) ||
+         (expr->as.call.callee->as.ident.length == 4 &&
+          strncmp(expr->as.call.callee->as.ident.start, "ceil", 4) == 0))) {
+        const char* name = expr->as.call.callee->as.ident.start;
+        int len = expr->as.call.callee->as.ident.length;
+        if (expr->as.call.arg_count != 1) {
+            runtime_error(eval, expr->line, "Math function takes 1 argument");
+            return val_none();
+        }
+        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        if (eval->had_error) {
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue res = val_none();
+        if (target.kind != VAL_NUMBER) {
+            runtime_error(eval, expr->line, "Math function requires a number");
+        } else {
+            double x = target.as.number_val;
+            if (len == 3 && strncmp(name, "abs", 3) == 0) {
+                res = val_number(fabs(x));
+            } else if (len == 5 && strncmp(name, "floor", 5) == 0) {
+                res = val_number(floor(x));
+            } else if (len == 4 && strncmp(name, "ceil", 4) == 0) {
+                res = val_number(ceil(x));
+            } else {
+                res = val_number(round(x));
+            }
         }
         nova_free_value(&target);
         return res;
