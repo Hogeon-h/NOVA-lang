@@ -1,0 +1,25 @@
+print("=== range & for ===")
+for x in range(1, 6, 2):
+    print(x)
+
+print("=== xor ===")
+print(xor(1, 0))
+print(xor(5, 3))
+
+print("=== list helpers ===")
+arr = [10, 20, 30]
+insert(arr, 1, 15)
+insert(arr, 0, 5)
+print(arr)
+print(index(arr, 15))
+print(index(arr, 999))
+print(remove(arr, 15))
+print(remove(arr, 999))
+print(arr)
+
+print("=== slice ===")
+print(slice(arr, 1, 3))
+print(slice(arr, 2))
+print(slice(arr, -2))
+print(slice(arr, 4, 2))
+print(arr)
