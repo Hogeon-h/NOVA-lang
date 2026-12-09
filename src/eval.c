@@ -182,6 +182,14 @@ static int list_append(NovaList* list, NovaValue item) {
     return 1;
 }
 
+static void list_clear_items(NovaList* list) {
+    if (!list || list->ref_count <= 0) return;
+    for (int i = 0; i < list->count; i++) {
+        nova_free_value(&list->items[i]);
+    }
+    list->count = 0;
+}
+
 static int is_truthy(NovaValue v) {
     switch (v.kind) {
         case VAL_NONE:
@@ -417,12 +425,33 @@ static int values_equal(NovaValue a, NovaValue b) {
     return 0;
 }
 
+static int list_contains_value(const NovaList* list, NovaValue needle) {
+    if (!list || list->ref_count <= 0) return 0;
+    for (int i = 0; i < list->count; i++) {
+        if (values_equal(needle, list->items[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int string_contains_bytes(const char* hay, int hay_len, const char* needle, int needle_len) {
+    if (needle_len <= 0) return 1;
+    if (!hay || !needle || hay_len < needle_len) return 0;
+    for (int i = 0; i <= hay_len - needle_len; i++) {
+        if (memcmp(hay + i, needle, (size_t)needle_len) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr) {
     NovaTokenType op = expr->as.binary.op;
 
     if (op == TOK_AND) {
         NovaValue left = eval_expr(eval, env, expr->as.binary.left);
-        if (!is_truthy(left)) {
+        if (eval->had_error || !is_truthy(left)) {
             return left;
         }
         nova_free_value(&left);
@@ -430,7 +459,7 @@ static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* 
     }
     if (op == TOK_OR) {
         NovaValue left = eval_expr(eval, env, expr->as.binary.left);
-        if (is_truthy(left)) {
+        if (eval->had_error || is_truthy(left)) {
             return left;
         }
         nova_free_value(&left);
@@ -438,13 +467,39 @@ static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* 
     }
 
     NovaValue left = eval_expr(eval, env, expr->as.binary.left);
+    if (eval->had_error) {
+        nova_free_value(&left);
+        return val_none();
+    }
+
     NovaValue right = eval_expr(eval, env, expr->as.binary.right);
+    if (eval->had_error) {
+        nova_free_value(&right);
+        nova_free_value(&left);
+        return val_none();
+    }
+
     NovaValue res = val_none();
 
     if (op == TOK_EQ) {
         res = val_bool(values_equal(left, right));
     } else if (op == TOK_NEQ) {
         res = val_bool(!values_equal(left, right));
+    } else if (op == TOK_IN) {
+        if (right.kind == VAL_LIST) {
+            res = val_bool(list_contains_value(right.as.list_val, left));
+        } else if (right.kind == VAL_STRING) {
+            if (left.kind != VAL_STRING) {
+                runtime_error(eval, expr->line, "'in' on a string requires a string left operand");
+            } else {
+                int found = string_contains_bytes(
+                    right.as.string_val.chars, right.as.string_val.length,
+                    left.as.string_val.chars, left.as.string_val.length);
+                res = val_bool(found);
+            }
+        } else {
+            runtime_error(eval, expr->line, "'in' requires a list or string on the right");
+        }
     } else if (op == TOK_LT || op == TOK_LTE || op == TOK_GT || op == TOK_GTE) {
         if (left.kind == VAL_NUMBER && right.kind == VAL_NUMBER) {
             double a = left.as.number_val;
@@ -662,6 +717,58 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
         }
         nova_free_value(&target);
         return popped;
+    }
+
+    /* Built-in: clear(list) */
+    if (expr->as.call.callee->kind == EXPR_VAR &&
+        expr->as.call.callee->as.ident.length == 5 &&
+        strncmp(expr->as.call.callee->as.ident.start, "clear", 5) == 0) {
+        if (expr->as.call.arg_count != 1) {
+            runtime_error(eval, expr->line, "clear() takes exactly 1 argument");
+            return val_none();
+        }
+        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        if (eval->had_error) {
+            nova_free_value(&target);
+            return val_none();
+        }
+        if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
+            runtime_error(eval, expr->line, "clear() requires a list");
+        } else {
+            list_clear_items(target.as.list_val);
+        }
+        nova_free_value(&target);
+        return val_none();
+    }
+
+    /* Built-in: contains(list, value) */
+    if (expr->as.call.callee->kind == EXPR_VAR &&
+        expr->as.call.callee->as.ident.length == 8 &&
+        strncmp(expr->as.call.callee->as.ident.start, "contains", 8) == 0) {
+        if (expr->as.call.arg_count != 2) {
+            runtime_error(eval, expr->line, "contains() takes exactly 2 arguments");
+            return val_none();
+        }
+        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        if (eval->had_error) {
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue item = eval_expr(eval, env, expr->as.call.args[1]);
+        if (eval->had_error) {
+            nova_free_value(&item);
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue res = val_none();
+        if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
+            runtime_error(eval, expr->line, "contains() first argument must be a list");
+        } else {
+            res = val_bool(list_contains_value(target.as.list_val, item));
+        }
+        nova_free_value(&item);
+        nova_free_value(&target);
+        return res;
     }
 
     NovaValue callee = eval_expr(eval, env, expr->as.call.callee);
