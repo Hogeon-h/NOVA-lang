@@ -2,7 +2,7 @@
 
 **NOVA** is a clean, readable, Python-inspired scripting language designed for general software development and game engine integration, with a **C** implementation for portability and host-engine interoperability.
 
-> **Status:** Pre-release (**v0.2.0**). Core syntax, functions, list data structures, membership (`in`), and list/string built-ins are implemented in C with ASan/LSan memory-safety checks; further language features and standard library additions are in progress.
+> **Status:** Pre-release (**v0.2.1**). Core syntax, functions, list data structures, membership (`in`), and list/string built-ins are implemented in C with ASan/LSan memory-safety checks; further language features and standard library additions are in progress.
 
 ---
 
@@ -16,7 +16,7 @@
 
 ---
 
-## Language Snapshot (v0.2.0)
+## Language Snapshot (v0.2.1)
 
 ### Confirmed & Implemented
 - **Blocks & Syntax:** Indentation-based blocks (`:`), no semicolons (`;`), no curly braces (`{}`) for blocks
