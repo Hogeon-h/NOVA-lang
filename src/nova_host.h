@@ -1,0 +1,35 @@
+#ifndef NOVA_HOST_H
+#define NOVA_HOST_H
+
+#include "eval.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* 엔진 컨텍스트(World, Scene, EntityManager 등) 연결 */
+void nova_host_set_userdata(NovaEvaluator* eval, void* user_data);
+void* nova_host_get_userdata(const NovaEvaluator* eval);
+
+/* C 함수를 NOVA 전역 함수로 등록 */
+int nova_host_register_fn(NovaEvaluator* eval, const char* name, NovaNativeFn fn);
+
+/* 문자열 또는 .nova 파일 실행 */
+int nova_host_eval_string(NovaEvaluator* eval, const char* source);
+int nova_host_eval_file(NovaEvaluator* eval, const char* path);
+
+/* 전역 변수 읽기 / 쓰기 */
+int nova_host_set_number(NovaEvaluator* eval, const char* name, double value);
+int nova_host_get_number(const NovaEvaluator* eval, const char* name, double* out_value);
+int nova_host_set_string(NovaEvaluator* eval, const char* name, const char* value);
+int nova_host_get_string(const NovaEvaluator* eval, const char* name, const char** out_chars, int* out_len);
+
+/* NOVA로 정의된 make 함수 호출 (예: on_update, on_collision) */
+int nova_host_call_func(NovaEvaluator* eval, const char* func_name,
+                        int argc, const NovaValue* argv, NovaValue* out_result);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

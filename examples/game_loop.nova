@@ -1,0 +1,7 @@
+wave_hp = 50
+
+make on_update(delta):
+    print("Frame delta:", delta)
+    if delta >= 0.032:
+        id = spawn_enemy(wave_hp)
+        print("Created enemy id:", id)

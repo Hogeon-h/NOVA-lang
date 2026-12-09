@@ -1,0 +1,217 @@
+#include "nova_host.h"
+#include "lexer.h"
+#include "parser.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int find_global_index(const NovaEnv* globals, const char* name) {
+    if (!globals || !name) return -1;
+    size_t len = strlen(name);
+    for (int i = 0; i < globals->count; i++) {
+        if (strlen(globals->names[i]) == len &&
+            memcmp(globals->names[i], name, len) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static NovaValue make_number_val(double n) {
+    NovaValue v;
+    memset(&v, 0, sizeof(v));
+    v.kind = VAL_NUMBER;
+    v.as.number_val = n;
+    return v;
+}
+
+static NovaValue make_string_val(const char* s) {
+    NovaValue v;
+    memset(&v, 0, sizeof(v));
+    v.kind = VAL_STRING;
+    size_t len = s ? strlen(s) : 0;
+    v.as.string_val.length = (int)len;
+    v.as.string_val.chars = (char*)malloc(len + 1);
+    if (!v.as.string_val.chars) {
+        v.kind = VAL_NONE;
+        v.as.string_val.length = 0;
+        return v;
+    }
+    if (len > 0) {
+        memcpy(v.as.string_val.chars, s, len);
+    }
+    v.as.string_val.chars[len] = '\0';
+    return v;
+}
+
+static NovaValue make_native_val(NovaNativeFn fn) {
+    NovaValue v;
+    memset(&v, 0, sizeof(v));
+    v.kind = VAL_NATIVE_FUNC;
+    v.as.native_fn = fn;
+    return v;
+}
+
+static int set_global_value(NovaEvaluator* eval, const char* name, NovaValue val) {
+    if (!eval || !eval->globals || !name) {
+        nova_free_value(&val);
+        return 0;
+    }
+    if (val.kind == VAL_NONE && val.as.string_val.chars == NULL && name[0] == '\0') {
+        return 0;
+    }
+    NovaEnv* g = eval->globals;
+    int idx = find_global_index(g, name);
+    if (idx >= 0) {
+        nova_free_value(&g->values[idx]);
+        g->values[idx] = val;
+        return 1;
+    }
+    if (g->count >= g->capacity) {
+        int next_cap = g->capacity == 0 ? 8 : g->capacity * 2;
+        char** next_names = (char**)realloc(g->names, sizeof(char*) * (size_t)next_cap);
+        NovaValue* next_vals = (NovaValue*)realloc(g->values, sizeof(NovaValue) * (size_t)next_cap);
+        if (!next_names || !next_vals) {
+            nova_free_value(&val);
+            return 0;
+        }
+        g->names = next_names;
+        g->values = next_vals;
+        g->capacity = next_cap;
+    }
+    size_t len = strlen(name);
+    char* copy = (char*)malloc(len + 1);
+    if (!copy) {
+        nova_free_value(&val);
+        return 0;
+    }
+    memcpy(copy, name, len + 1);
+    g->names[g->count] = copy;
+    g->values[g->count] = val;
+    g->count++;
+    return 1;
+}
+
+void nova_host_set_userdata(NovaEvaluator* eval, void* user_data) {
+    if (!eval) return;
+    eval->user_data = user_data;
+}
+
+void* nova_host_get_userdata(const NovaEvaluator* eval) {
+    if (!eval) return NULL;
+    return eval->user_data;
+}
+
+int nova_host_register_fn(NovaEvaluator* eval, const char* name, NovaNativeFn fn) {
+    if (!eval || !name || !fn) return 0;
+    return set_global_value(eval, name, make_native_val(fn));
+}
+
+int nova_host_eval_string(NovaEvaluator* eval, const char* source) {
+    if (!eval || !source) return 0;
+
+    NovaLexer lexer;
+    nova_lexer_init(&lexer, source);
+
+    NovaParser parser;
+    nova_parser_init(&parser, &lexer);
+
+    NovaProgram program = nova_parse_program(&parser);
+    int ok = 0;
+
+    if (!parser.had_error) {
+        NovaValue res = nova_eval_program(eval, &program);
+        nova_free_value(&res);
+        ok = !eval->had_error;
+    }
+
+    nova_free_program(&program);
+    return ok;
+}
+
+int nova_host_eval_file(NovaEvaluator* eval, const char* path) {
+    if (!eval || !path) return 0;
+    FILE* fp = fopen(path, "rb");
+    if (!fp) return 0;
+
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return 0;
+    }
+    long size = ftell(fp);
+    if (size < 0) {
+        fclose(fp);
+        return 0;
+    }
+    rewind(fp);
+
+    char* buf = (char*)malloc((size_t)size + 1);
+    if (!buf) {
+        fclose(fp);
+        return 0;
+    }
+
+    size_t read_n = fread(buf, 1, (size_t)size, fp);
+    fclose(fp);
+    if (read_n != (size_t)size) {
+        free(buf);
+        return 0;
+    }
+    buf[size] = '\0';
+
+    int ok = nova_host_eval_string(eval, buf);
+    free(buf);
+    return ok;
+}
+
+int nova_host_set_number(NovaEvaluator* eval, const char* name, double value) {
+    return set_global_value(eval, name, make_number_val(value));
+}
+
+int nova_host_get_number(const NovaEvaluator* eval, const char* name, double* out_value) {
+    if (!eval || !eval->globals || !name || !out_value) return 0;
+    int idx = find_global_index(eval->globals, name);
+    if (idx < 0 || eval->globals->values[idx].kind != VAL_NUMBER) return 0;
+    *out_value = eval->globals->values[idx].as.number_val;
+    return 1;
+}
+
+int nova_host_set_string(NovaEvaluator* eval, const char* name, const char* value) {
+    NovaValue v = make_string_val(value);
+    if (v.kind != VAL_STRING) return 0;
+    return set_global_value(eval, name, v);
+}
+
+int nova_host_get_string(const NovaEvaluator* eval, const char* name, const char** out_chars, int* out_len) {
+    if (!eval || !eval->globals || !name || !out_chars) return 0;
+    int idx = find_global_index(eval->globals, name);
+    if (idx < 0 || eval->globals->values[idx].kind != VAL_STRING) return 0;
+    *out_chars = eval->globals->values[idx].as.string_val.chars;
+    if (out_len) {
+        *out_len = eval->globals->values[idx].as.string_val.length;
+    }
+    return 1;
+}
+
+int nova_host_call_func(NovaEvaluator* eval, const char* func_name,
+                        int argc, const NovaValue* argv, NovaValue* out_result) {
+    if (!eval || !eval->globals || !func_name || eval->had_error) return 0;
+    int idx = find_global_index(eval->globals, func_name);
+    if (idx < 0) return 0;
+
+    NovaValue fn_val = eval->globals->values[idx];
+    if (fn_val.kind != VAL_FUNC && fn_val.kind != VAL_NATIVE_FUNC) return 0;
+
+    NovaValue res = nova_call_value(eval, fn_val, argc, argv, 0);
+    if (eval->had_error) {
+        nova_free_value(&res);
+        return 0;
+    }
+
+    if (out_result) {
+        *out_result = res;
+    } else {
+        nova_free_value(&res);
+    }
+    return 1;
+}

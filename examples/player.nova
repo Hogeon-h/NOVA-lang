@@ -1,0 +1,16 @@
+speed = 200
+power = 2 ^ 3
+print("power:", power)
+
+make check_speed(spd):
+    if spd >= 100 and True:
+        return "Fast"
+    else:
+        return "Slow"
+
+print("status:", check_speed(speed))
+
+hp = 3
+while hp > 0:
+    print("hp:", hp)
+    hp -= 1
