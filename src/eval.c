@@ -465,6 +465,18 @@ static int list_find_index(const NovaList* list, NovaValue needle) {
     return -1;
 }
 
+static int list_remove_value(NovaList* list, NovaValue needle) {
+    int idx = list_find_index(list, needle);
+    if (idx < 0) return 0;
+    nova_free_value(&list->items[idx]);
+    if (idx < list->count - 1) {
+        memmove(&list->items[idx], &list->items[idx + 1],
+                sizeof(NovaValue) * (size_t)(list->count - 1 - idx));
+    }
+    list->count--;
+    return 1;
+}
+
 static int string_contains_bytes(const char* hay, int hay_len, const char* needle, int needle_len) {
     if (needle_len <= 0) return 1;
     if (!hay || !needle || hay_len < needle_len) return 0;
@@ -874,6 +886,38 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             runtime_error(eval, expr->line, "index() first argument must be a list");
         } else {
             res = val_number((double)list_find_index(target.as.list_val, item));
+        }
+
+        nova_free_value(&item);
+        nova_free_value(&target);
+        return res;
+    }
+
+    /* Built-in: remove(list, value) */
+    if (expr->as.call.callee->kind == EXPR_VAR &&
+        expr->as.call.callee->as.ident.length == 6 &&
+        strncmp(expr->as.call.callee->as.ident.start, "remove", 6) == 0) {
+        if (expr->as.call.arg_count != 2) {
+            runtime_error(eval, expr->line, "remove() takes exactly 2 arguments");
+            return val_none();
+        }
+        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        if (eval->had_error) {
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue item = eval_expr(eval, env, expr->as.call.args[1]);
+        if (eval->had_error) {
+            nova_free_value(&item);
+            nova_free_value(&target);
+            return val_none();
+        }
+
+        NovaValue res = val_none();
+        if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
+            runtime_error(eval, expr->line, "remove() first argument must be a list");
+        } else {
+            res = val_bool(list_remove_value(target.as.list_val, item));
         }
 
         nova_free_value(&item);
