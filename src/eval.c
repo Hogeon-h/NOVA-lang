@@ -1,4 +1,5 @@
 #include "eval.h"
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -771,6 +772,106 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
         return res;
     }
 
+    /* Built-in: range(stop) / range(start, stop) / range(start, stop, step) */
+    if (expr->as.call.callee->kind == EXPR_VAR &&
+        expr->as.call.callee->as.ident.length == 5 &&
+        strncmp(expr->as.call.callee->as.ident.start, "range", 5) == 0) {
+        int argc = expr->as.call.arg_count;
+        if (argc < 1 || argc > 3) {
+            runtime_error(eval, expr->line, "range() takes 1 to 3 arguments");
+            return val_none();
+        }
+
+        NovaValue raw_args[3];
+        for (int i = 0; i < argc; i++) {
+            raw_args[i] = eval_expr(eval, env, expr->as.call.args[i]);
+            if (eval->had_error) {
+                for (int j = 0; j <= i; j++) {
+                    nova_free_value(&raw_args[j]);
+                }
+                return val_none();
+            }
+        }
+
+        int invalid_type = 0;
+        for (int i = 0; i < argc; i++) {
+            if (raw_args[i].kind != VAL_NUMBER) {
+                invalid_type = 1;
+                break;
+            }
+        }
+
+        if (invalid_type) {
+            for (int i = 0; i < argc; i++) {
+                nova_free_value(&raw_args[i]);
+            }
+            runtime_error(eval, expr->line, "range() arguments must be numbers");
+            return val_none();
+        }
+
+        double start_d = 0.0;
+        double stop_d = 0.0;
+        double step_d = 1.0;
+
+        if (argc == 1) {
+            stop_d = raw_args[0].as.number_val;
+        } else if (argc == 2) {
+            start_d = raw_args[0].as.number_val;
+            stop_d = raw_args[1].as.number_val;
+        } else {
+            start_d = raw_args[0].as.number_val;
+            stop_d = raw_args[1].as.number_val;
+            step_d = raw_args[2].as.number_val;
+        }
+
+        for (int i = 0; i < argc; i++) {
+            nova_free_value(&raw_args[i]);
+        }
+
+        long start = (long)trunc(start_d);
+        long stop = (long)trunc(stop_d);
+        long step = (long)trunc(step_d);
+
+        if (step == 0) {
+            runtime_error(eval, expr->line, "range() step argument must not be zero");
+            return val_none();
+        }
+
+        NovaList* list = list_new(8);
+        if (!list) {
+            runtime_error(eval, expr->line, "Out of memory allocating range list");
+            return val_none();
+        }
+
+        if (step > 0) {
+            for (long cur = start; cur < stop; cur += step) {
+                NovaValue item = val_number((double)cur);
+                if (!list_append(list, item)) {
+                    nova_free_value(&item);
+                    list_release(list);
+                    runtime_error(eval, expr->line, "Out of memory appending to range list");
+                    return val_none();
+                }
+                nova_free_value(&item);
+                if (cur > LONG_MAX - step) break;
+            }
+        } else {
+            for (long cur = start; cur > stop; cur += step) {
+                NovaValue item = val_number((double)cur);
+                if (!list_append(list, item)) {
+                    nova_free_value(&item);
+                    list_release(list);
+                    runtime_error(eval, expr->line, "Out of memory appending to range list");
+                    return val_none();
+                }
+                nova_free_value(&item);
+                if (cur < LONG_MIN - step) break;
+            }
+        }
+
+        return val_list_take(list);
+    }
+
     NovaValue callee = eval_expr(eval, env, expr->as.call.callee);
     if (eval->had_error) {
         nova_free_value(&callee);
@@ -1097,6 +1198,76 @@ static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStm
                 nova_free_value(&step.value);
             }
             return exec_normal(val_none());
+        }
+
+        case STMT_FOR: {
+            NovaValue iter_val = eval_expr(eval, env, stmt->as.for_stmt.iterable);
+            if (eval->had_error) {
+                nova_free_value(&iter_val);
+                return exec_normal(val_none());
+            }
+
+            NovaExecResult final_res = exec_normal(val_none());
+
+            if (iter_val.kind == VAL_LIST) {
+                NovaList* list = iter_val.as.list_val;
+                if (!list || list->ref_count <= 0) {
+                    runtime_error(eval, stmt->line, "Invalid list in for loop");
+                } else {
+                    for (int i = 0; i < list->count; i++) {
+                        if (eval->had_error) break;
+                        NovaValue elem = clone_value(list->items[i]);
+                        env_set_local(env, stmt->as.for_stmt.var_start,
+                                      stmt->as.for_stmt.var_length, elem);
+                        nova_free_value(&elem);
+
+                        NovaExecResult step = exec_stmt(eval, env, stmt->as.for_stmt.body);
+                        if (step.flow == FLOW_RETURN) {
+                            final_res = step;
+                            break;
+                        }
+                        if (step.flow == FLOW_BREAK) {
+                            nova_free_value(&step.value);
+                            break;
+                        }
+                        if (step.flow == FLOW_CONTINUE) {
+                            nova_free_value(&step.value);
+                            continue;
+                        }
+                        nova_free_value(&step.value);
+                    }
+                }
+            } else if (iter_val.kind == VAL_STRING) {
+                const char* chars = iter_val.as.string_val.chars;
+                int len = iter_val.as.string_val.length;
+                for (int i = 0; i < len; i++) {
+                    if (eval->had_error) break;
+                    NovaValue ch = val_string_n(chars ? (chars + i) : "", 1);
+                    env_set_local(env, stmt->as.for_stmt.var_start,
+                                  stmt->as.for_stmt.var_length, ch);
+                    nova_free_value(&ch);
+
+                    NovaExecResult step = exec_stmt(eval, env, stmt->as.for_stmt.body);
+                    if (step.flow == FLOW_RETURN) {
+                        final_res = step;
+                        break;
+                    }
+                    if (step.flow == FLOW_BREAK) {
+                        nova_free_value(&step.value);
+                        break;
+                    }
+                    if (step.flow == FLOW_CONTINUE) {
+                        nova_free_value(&step.value);
+                        continue;
+                    }
+                    nova_free_value(&step.value);
+                }
+            } else {
+                runtime_error(eval, stmt->line, "for loop requires a list or string");
+            }
+
+            nova_free_value(&iter_val);
+            return final_res;
         }
 
         case STMT_FUNC_DEF: {

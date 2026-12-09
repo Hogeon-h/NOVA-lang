@@ -70,6 +70,7 @@ typedef enum {
     STMT_PASS,
     STMT_IF,
     STMT_WHILE,
+    STMT_FOR,
     STMT_FUNC_DEF,
     STMT_BLOCK
 } NovaStmtKind;
@@ -102,6 +103,12 @@ struct NovaStmt {
             NovaExpr* condition;
             NovaStmt* body; /* STMT_BLOCK */
         } while_stmt;
+        struct {
+            const char* var_start;
+            int var_length;
+            NovaExpr* iterable;
+            NovaStmt* body; /* STMT_BLOCK */
+        } for_stmt;
         struct {
             const char* name_start;
             int name_length;

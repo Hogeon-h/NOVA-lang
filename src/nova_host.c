@@ -160,6 +160,7 @@ int nova_host_eval_file(NovaEvaluator* eval, const char* path) {
     buf[size] = '\0';
 
     int ok = nova_host_eval_string(eval, buf);
+    memset(buf, 0xAA, (size_t)size);
     free(buf);
     return ok;
 }
