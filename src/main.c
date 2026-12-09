@@ -18,7 +18,7 @@ static NovaValue native_spawn_enemy(NovaEvaluator* eval, int argc, const NovaVal
     GameContext* ctx = (GameContext*)user_data;
 
     double hp = 100.0;
-    if (argc >= 1 && argv[0].kind == VAL_NUMBER) {
+    if (argc >= 1 && argv && argv[0].kind == VAL_NUMBER) {
         hp = argv[0].as.number_val;
     }
 
@@ -35,6 +35,11 @@ static NovaValue native_spawn_enemy(NovaEvaluator* eval, int argc, const NovaVal
 }
 
 static char* read_file_all(const char* path) {
+    if (!path) {
+        fprintf(stderr, "Error: Invalid file path\n");
+        return NULL;
+    }
+
     struct stat st;
     if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
         fprintf(stderr, "Error: '%s' is a directory\n", path);

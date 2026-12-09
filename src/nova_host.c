@@ -1,15 +1,21 @@
 #include "nova_host.h"
 #include "lexer.h"
 #include "parser.h"
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+
+#define NOVA_HOST_MAX_SOURCE_BYTES (64L * 1024L * 1024L)
 
 static int find_global_index(const NovaEnv* globals, const char* name) {
     if (!globals || !name) return -1;
     size_t len = strlen(name);
     for (int i = 0; i < globals->count; i++) {
-        if (strlen(globals->names[i]) == len &&
+        if (globals->names[i] &&
+            strlen(globals->names[i]) == len &&
             memcmp(globals->names[i], name, len) == 0) {
             return i;
         }
@@ -29,16 +35,21 @@ static NovaValue make_string_val(const char* s) {
     NovaValue v;
     memset(&v, 0, sizeof(v));
     v.kind = VAL_STRING;
-    size_t len = s ? strlen(s) : 0;
-    v.as.string_val.length = (int)len;
-    v.as.string_val.chars = (char*)malloc(len + 1);
+    size_t raw_len = s ? strlen(s) : 0;
+    if (raw_len > (size_t)INT_MAX) {
+        v.kind = VAL_NONE;
+        return v;
+    }
+    int len = (int)raw_len;
+    v.as.string_val.length = len;
+    v.as.string_val.chars = (char*)malloc((size_t)len + 1);
     if (!v.as.string_val.chars) {
         v.kind = VAL_NONE;
         v.as.string_val.length = 0;
         return v;
     }
     if (len > 0) {
-        memcpy(v.as.string_val.chars, s, len);
+        memcpy(v.as.string_val.chars, s, (size_t)len);
     }
     v.as.string_val.chars[len] = '\0';
     return v;
@@ -68,14 +79,26 @@ static int set_global_value(NovaEvaluator* eval, const char* name, NovaValue val
         return 1;
     }
     if (g->count >= g->capacity) {
-        int next_cap = g->capacity == 0 ? 8 : g->capacity * 2;
+        int next_cap = 8;
+        if (g->capacity > 0) {
+            if (g->capacity > INT_MAX / 2) {
+                nova_free_value(&val);
+                return 0;
+            }
+            next_cap = g->capacity * 2;
+        }
         char** next_names = (char**)realloc(g->names, sizeof(char*) * (size_t)next_cap);
-        NovaValue* next_vals = (NovaValue*)realloc(g->values, sizeof(NovaValue) * (size_t)next_cap);
-        if (!next_names || !next_vals) {
+        if (!next_names) {
             nova_free_value(&val);
             return 0;
         }
         g->names = next_names;
+
+        NovaValue* next_vals = (NovaValue*)realloc(g->values, sizeof(NovaValue) * (size_t)next_cap);
+        if (!next_vals) {
+            nova_free_value(&val);
+            return 0;
+        }
         g->values = next_vals;
         g->capacity = next_cap;
     }
@@ -131,6 +154,12 @@ int nova_host_eval_string(NovaEvaluator* eval, const char* source) {
 
 int nova_host_eval_file(NovaEvaluator* eval, const char* path) {
     if (!eval || !path) return 0;
+
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        return 0;
+    }
+
     FILE* fp = fopen(path, "rb");
     if (!fp) return 0;
 
@@ -139,7 +168,8 @@ int nova_host_eval_file(NovaEvaluator* eval, const char* path) {
         return 0;
     }
     long size = ftell(fp);
-    if (size < 0) {
+    if (size < 0 || size > NOVA_HOST_MAX_SOURCE_BYTES ||
+        (unsigned long)size >= (unsigned long)SIZE_MAX) {
         fclose(fp);
         return 0;
     }
