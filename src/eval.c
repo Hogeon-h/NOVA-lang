@@ -537,6 +537,43 @@ static int string_count_bytes(const char* hay, int hay_len, const char* needle, 
     return c;
 }
 
+static int string_find_bytes(const char* hay, int hay_len, const char* needle, int needle_len) {
+    if (!hay || !needle) return -1;
+    if (needle_len <= 0) return 0;
+    if (hay_len < needle_len) return -1;
+    for (int i = 0; i <= hay_len - needle_len; i++) {
+        if (memcmp(hay + i, needle, (size_t)needle_len) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static NovaValue string_repeat_val(const char* chars, int len, long count) {
+    if (count == 0 || !chars || len <= 0) {
+        return val_string_n("", 0);
+    }
+    long total_long = (long)len * count;
+    if (total_long < 0 || total_long > INT_MAX) {
+        return val_none();
+    }
+    int total = (int)total_long;
+    char* buf = (char*)malloc((size_t)total + 1);
+    if (!buf) {
+        return val_none();
+    }
+    for (long i = 0; i < count; i++) {
+        memcpy(buf + (size_t)i * (size_t)len, chars, (size_t)len);
+    }
+    buf[total] = '\0';
+    NovaValue out;
+    memset(&out, 0, sizeof(out));
+    out.kind = VAL_STRING;
+    out.as.string_val.chars = buf;
+    out.as.string_val.length = total;
+    return out;
+}
+
 static void normalize_slice_bounds(long n, long start_raw, long end_raw, int has_end,
                                    long* out_start, long* out_end) {
     long s = start_raw;
@@ -1200,6 +1237,167 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             runtime_error(eval, expr->line, "count() first argument must be a list or string");
         }
         nova_free_value(&needle);
+        nova_free_value(&target);
+        return res;
+    }
+
+    /* Built-in: find(list_or_str, needle) */
+    if (expr->as.call.callee->kind == EXPR_VAR &&
+        expr->as.call.callee->as.ident.length == 4 &&
+        strncmp(expr->as.call.callee->as.ident.start, "find", 4) == 0) {
+        if (expr->as.call.arg_count != 2) {
+            runtime_error(eval, expr->line, "find() takes 2 arguments");
+            return val_none();
+        }
+        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        if (eval->had_error) {
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue needle = eval_expr(eval, env, expr->as.call.args[1]);
+        if (eval->had_error) {
+            nova_free_value(&needle);
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue res = val_none();
+        if (target.kind == VAL_LIST && target.as.list_val && target.as.list_val->ref_count > 0) {
+            res = val_number((double)list_find_index(target.as.list_val, needle));
+        } else if (target.kind == VAL_STRING) {
+            if (needle.kind != VAL_STRING) {
+                runtime_error(eval, expr->line, "find() on a string requires a string needle");
+            } else {
+                res = val_number((double)string_find_bytes(
+                    target.as.string_val.chars, target.as.string_val.length,
+                    needle.as.string_val.chars, needle.as.string_val.length));
+            }
+        } else {
+            runtime_error(eval, expr->line, "find() first argument must be a list or string");
+        }
+        nova_free_value(&needle);
+        nova_free_value(&target);
+        return res;
+    }
+
+    /* Built-in: repeat(str, count) */
+    if (expr->as.call.callee->kind == EXPR_VAR &&
+        expr->as.call.callee->as.ident.length == 6 &&
+        strncmp(expr->as.call.callee->as.ident.start, "repeat", 6) == 0) {
+        if (expr->as.call.arg_count != 2) {
+            runtime_error(eval, expr->line, "repeat() takes 2 arguments");
+            return val_none();
+        }
+        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        if (eval->had_error) {
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue cnt_val = eval_expr(eval, env, expr->as.call.args[1]);
+        if (eval->had_error) {
+            nova_free_value(&cnt_val);
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue res = val_none();
+        if (target.kind != VAL_STRING) {
+            runtime_error(eval, expr->line, "repeat() first argument must be a string");
+        } else if (cnt_val.kind != VAL_NUMBER) {
+            runtime_error(eval, expr->line, "repeat() count must be a number");
+        } else {
+            double raw = cnt_val.as.number_val;
+            long count = (long)trunc(raw);
+            if (fabs(raw - (double)count) >= 1e-12 || count < 0) {
+                runtime_error(eval, expr->line, "repeat() count must be a non-negative integer");
+            } else {
+                res = string_repeat_val(target.as.string_val.chars, target.as.string_val.length, count);
+                if (res.kind != VAL_STRING) {
+                    runtime_error(eval, expr->line, "repeat() failed (overflow or out of memory)");
+                }
+            }
+        }
+        nova_free_value(&cnt_val);
+        nova_free_value(&target);
+        return res;
+    }
+
+    /* Built-in: sum(list) */
+    if (expr->as.call.callee->kind == EXPR_VAR &&
+        expr->as.call.callee->as.ident.length == 3 &&
+        strncmp(expr->as.call.callee->as.ident.start, "sum", 3) == 0) {
+        if (expr->as.call.arg_count != 1) {
+            runtime_error(eval, expr->line, "sum() takes 1 argument");
+            return val_none();
+        }
+        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        if (eval->had_error) {
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue res = val_none();
+        if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
+            runtime_error(eval, expr->line, "sum() requires a list");
+        } else {
+            double acc = 0.0;
+            int ok = 1;
+            for (int i = 0; i < target.as.list_val->count; i++) {
+                if (target.as.list_val->items[i].kind != VAL_NUMBER) {
+                    ok = 0;
+                    break;
+                }
+                acc += target.as.list_val->items[i].as.number_val;
+            }
+            if (!ok) {
+                runtime_error(eval, expr->line, "sum() requires a list of numbers");
+            } else {
+                res = val_number(acc);
+            }
+        }
+        nova_free_value(&target);
+        return res;
+    }
+
+    /* Built-in: min(list) / max(list) */
+    if (expr->as.call.callee->kind == EXPR_VAR &&
+        expr->as.call.callee->as.ident.length == 3 &&
+        (strncmp(expr->as.call.callee->as.ident.start, "min", 3) == 0 ||
+         strncmp(expr->as.call.callee->as.ident.start, "max", 3) == 0)) {
+        int is_min = (strncmp(expr->as.call.callee->as.ident.start, "min", 3) == 0);
+        if (expr->as.call.arg_count != 1) {
+            runtime_error(eval, expr->line, is_min ? "min() takes 1 argument" : "max() takes 1 argument");
+            return val_none();
+        }
+        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        if (eval->had_error) {
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue res = val_none();
+        if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
+            runtime_error(eval, expr->line, is_min ? "min() requires a list" : "max() requires a list");
+        } else if (target.as.list_val->count <= 0) {
+            runtime_error(eval, expr->line, is_min ? "min() of an empty list" : "max() of an empty list");
+        } else {
+            int ok = 1;
+            if (target.as.list_val->items[0].kind != VAL_NUMBER) {
+                ok = 0;
+            }
+            double best = ok ? target.as.list_val->items[0].as.number_val : 0.0;
+            for (int i = 1; ok && i < target.as.list_val->count; i++) {
+                if (target.as.list_val->items[i].kind != VAL_NUMBER) {
+                    ok = 0;
+                    break;
+                }
+                double cur = target.as.list_val->items[i].as.number_val;
+                if (is_min ? (cur < best) : (cur > best)) {
+                    best = cur;
+                }
+            }
+            if (!ok) {
+                runtime_error(eval, expr->line, is_min ? "min() requires a list of numbers" : "max() requires a list of numbers");
+            } else {
+                res = val_number(best);
+            }
+        }
         nova_free_value(&target);
         return res;
     }
