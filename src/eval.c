@@ -98,10 +98,11 @@ static NovaList* list_concat_new(const NovaList* a, const NovaList* b) {
 }
 
 static NovaList* list_repeat_new(const NovaList* src, long count) {
-    if (!src || src->ref_count <= 0) return NULL;
+    if (!src || src->ref_count <= 0 || count < 0) return NULL;
     if (count == 0 || src->count == 0) {
         return nova_list_new(0);
     }
+    if (count > LONG_MAX / (long)src->count) return NULL;
     long total_long = (long)src->count * count;
     if (total_long < 0 || total_long > INT_MAX) return NULL;
     int total = (int)total_long;
@@ -311,10 +312,13 @@ static void env_set_local(NovaEnv* env, const char* name, int len, NovaValue val
         return;
     }
     if (env->count >= env->capacity) {
-        int next_cap = env->capacity == 0 ? 8 : env->capacity * 2;
-        if (next_cap < env->capacity) {
-            nova_free_value(&copied);
-            return;
+        int next_cap = 8;
+        if (env->capacity > 0) {
+            if (env->capacity > INT_MAX / 2) {
+                nova_free_value(&copied);
+                return;
+            }
+            next_cap = env->capacity * 2;
         }
         char** next_names = (char**)realloc(env->names, sizeof(char*) * (size_t)next_cap);
         NovaValue* next_vals = (NovaValue*)realloc(env->values, sizeof(NovaValue) * (size_t)next_cap);
@@ -513,8 +517,14 @@ static int string_find_bytes(const char* hay, int hay_len, const char* needle, i
 }
 
 static NovaValue string_repeat_val(const char* chars, int len, long count) {
+    if (count < 0) {
+        return nova_val_none();
+    }
     if (count == 0 || !chars || len <= 0) {
         return nova_val_string_n("", 0);
+    }
+    if (count > LONG_MAX / (long)len) {
+        return nova_val_none();
     }
     long total_long = (long)len * count;
     if (total_long < 0 || total_long > INT_MAX) {

@@ -153,10 +153,13 @@ void nova_list_release(NovaList* list) {
 }
 
 int nova_list_append(NovaList* list, NovaValue item) {
-    if (!list || list->ref_count <= 0) return 0;
+    if (!list || list->ref_count <= 0 || list->count < 0 || list->count == INT_MAX) return 0;
     if (list->count >= list->capacity) {
-        int next_cap = list->capacity == 0 ? 4 : list->capacity * 2;
-        if (next_cap < list->capacity) return 0;
+        int next_cap = 4;
+        if (list->capacity > 0) {
+            if (list->capacity > INT_MAX / 2) return 0;
+            next_cap = list->capacity * 2;
+        }
         NovaValue* next_items = (NovaValue*)realloc(
             list->items, sizeof(NovaValue) * (size_t)next_cap);
         if (!next_items) return 0;
@@ -169,10 +172,16 @@ int nova_list_append(NovaList* list, NovaValue item) {
 }
 
 int nova_list_insert_at(NovaList* list, int idx, NovaValue item) {
-    if (!list || list->ref_count <= 0 || idx < 0 || idx > list->count) return 0;
+    if (!list || list->ref_count <= 0 || list->count < 0 || list->count == INT_MAX ||
+        idx < 0 || idx > list->count) {
+        return 0;
+    }
     if (list->count >= list->capacity) {
-        int next_cap = list->capacity == 0 ? 4 : list->capacity * 2;
-        if (next_cap < list->capacity) return 0;
+        int next_cap = 4;
+        if (list->capacity > 0) {
+            if (list->capacity > INT_MAX / 2) return 0;
+            next_cap = list->capacity * 2;
+        }
         NovaValue* next_items = (NovaValue*)realloc(
             list->items, sizeof(NovaValue) * (size_t)next_cap);
         if (!next_items) return 0;
