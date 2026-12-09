@@ -1,0 +1,3 @@
+arr = []
+x = pop(arr)
+print(x)

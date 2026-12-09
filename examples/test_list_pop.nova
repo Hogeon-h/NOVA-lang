@@ -1,0 +1,9 @@
+arr = [10, 20, [30, 40]]
+last = pop(arr)
+print(last)
+print(len(arr))
+print(arr)
+
+val = pop(arr)
+print(val)
+print(arr)

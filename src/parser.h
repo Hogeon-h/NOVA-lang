@@ -9,6 +9,8 @@ typedef enum {
     EXPR_LITERAL_BOOL,
     EXPR_LITERAL_NONE,
     EXPR_VAR,
+    EXPR_LIST,
+    EXPR_INDEX,
     EXPR_UNARY,
     EXPR_BINARY,
     EXPR_CALL
@@ -32,6 +34,15 @@ struct NovaExpr {
             int length;
         } ident;
         struct {
+            NovaExpr** items;
+            int count;
+            int capacity;
+        } list_literal;
+        struct {
+            NovaExpr* target;
+            NovaExpr* index;
+        } index;
+        struct {
             NovaTokenType op;
             NovaExpr* right;
         } unary;
@@ -52,7 +63,10 @@ struct NovaExpr {
 typedef enum {
     STMT_EXPR,
     STMT_ASSIGN,
+    STMT_INDEX_ASSIGN,
     STMT_RETURN,
+    STMT_BREAK,
+    STMT_CONTINUE,
     STMT_PASS,
     STMT_IF,
     STMT_WHILE,
@@ -63,6 +77,7 @@ typedef enum {
 struct NovaStmt {
     NovaStmtKind kind;
     int line;
+    int ref_count;
     union {
         NovaExpr* expr;
         struct {
@@ -71,6 +86,12 @@ struct NovaStmt {
             NovaTokenType op; /* TOK_ASSIGN, TOK_PLUS_EQ, TOK_MINUS_EQ */
             NovaExpr* value;
         } assign;
+        struct {
+            NovaExpr* target;
+            NovaExpr* index;
+            NovaTokenType op; /* TOK_ASSIGN, TOK_PLUS_EQ, TOK_MINUS_EQ */
+            NovaExpr* value;
+        } index_assign;
         NovaExpr* return_value;
         struct {
             NovaExpr* condition;
@@ -112,6 +133,7 @@ typedef struct {
 
 void nova_parser_init(NovaParser* parser, NovaLexer* lexer);
 NovaProgram nova_parse_program(NovaParser* parser);
+void nova_free_stmt(NovaStmt* stmt);
 void nova_free_program(NovaProgram* program);
 void nova_print_program(const NovaProgram* program, int indent);
 

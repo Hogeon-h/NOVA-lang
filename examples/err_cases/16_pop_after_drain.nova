@@ -1,0 +1,4 @@
+arr = [1]
+v = pop(arr)
+print(v)
+v2 = pop(arr)

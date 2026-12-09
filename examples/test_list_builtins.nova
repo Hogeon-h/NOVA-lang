@@ -1,0 +1,8 @@
+arr = [10, 20]
+print(len(arr))
+
+push(arr, 30)
+push(arr, [40, 50])
+print(len(arr))
+print(arr)
+print(arr[3][1])

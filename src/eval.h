@@ -8,6 +8,7 @@ typedef enum {
     VAL_BOOL,
     VAL_NUMBER,
     VAL_STRING,
+    VAL_LIST,
     VAL_FUNC,
     VAL_NATIVE_FUNC
 } NovaValueKind;
@@ -15,8 +16,16 @@ typedef enum {
 typedef struct NovaEnv NovaEnv;
 typedef struct NovaEvaluator NovaEvaluator;
 typedef struct NovaValue NovaValue;
+typedef struct NovaList NovaList;
 
 typedef NovaValue (*NovaNativeFn)(NovaEvaluator* eval, int argc, const NovaValue* argv, void* user_data);
+
+struct NovaList {
+    NovaValue* items;
+    int count;
+    int capacity;
+    int ref_count;
+};
 
 struct NovaValue {
     NovaValueKind kind;
@@ -27,6 +36,7 @@ struct NovaValue {
             char* chars;
             int length;
         } string_val;
+        NovaList* list_val;
         struct {
             const NovaStmt* decl; /* STMT_FUNC_DEF */
             NovaEnv* closure;
@@ -37,6 +47,7 @@ struct NovaValue {
 
 struct NovaEnv {
     NovaEnv* parent;
+    int ref_count;
     char** names;
     NovaValue* values;
     int count;

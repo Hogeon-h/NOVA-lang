@@ -1,0 +1,14 @@
+empty = []
+nums = [10, 20, 30, 40]
+mixed = [1, "nova", True, None, [100, 200]]
+
+print(empty)
+print(nums)
+print(mixed)
+
+print(nums[0])
+print(nums[3])
+print(mixed[1])
+print(mixed[2])
+print(mixed[3])
+print(["a", "b", "c"][1])
