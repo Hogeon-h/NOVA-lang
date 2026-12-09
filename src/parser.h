@@ -13,6 +13,7 @@ typedef enum {
     EXPR_INDEX,
     EXPR_UNARY,
     EXPR_BINARY,
+    EXPR_CHAINED_CMP,
     EXPR_CALL,
     EXPR_TERNARY
 } NovaExprKind;
@@ -52,6 +53,11 @@ struct NovaExpr {
             NovaExpr* left;
             NovaExpr* right;
         } binary;
+        struct {
+            NovaExpr** operands; /* count items */
+            NovaTokenType* ops;  /* count - 1 items (TOK_NOT means 'not in') */
+            int count;
+        } chained_cmp;
         struct {
             NovaExpr* callee;
             NovaExpr** args;
@@ -120,6 +126,7 @@ struct NovaStmt {
             int name_length;
             const char** params;
             int* param_lengths;
+            NovaExpr** default_values;
             int param_count;
             NovaStmt* body; /* STMT_BLOCK */
         } func_def;

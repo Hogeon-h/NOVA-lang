@@ -370,33 +370,161 @@ static NovaExpr* parse_and(NovaParser* parser) {
 }
 
 static NovaExpr* parse_comparison(NovaParser* parser) {
-    NovaExpr* expr = parse_term(parser);
-    if (!expr) return NULL;
-    while (check(parser, TOK_EQ) || check(parser, TOK_NEQ) ||
-           check(parser, TOK_LT) || check(parser, TOK_LTE) ||
-           check(parser, TOK_GT) || check(parser, TOK_GTE) ||
-           check(parser, TOK_IN)) {
-        NovaTokenType op = parser->current.type;
-        int line = parser->current.line;
-        advance_tok(parser);
+    NovaExpr* first = parse_term(parser);
+    if (!first) return NULL;
+
+    NovaExpr** operands = NULL;
+    NovaTokenType* ops = NULL;
+    int count = 0;
+    int cap = 0;
+
+    for (;;) {
+        NovaTokenType op;
+
+        if (check(parser, TOK_EQ) || check(parser, TOK_NEQ) ||
+            check(parser, TOK_LT) || check(parser, TOK_LTE) ||
+            check(parser, TOK_GT) || check(parser, TOK_GTE) ||
+            check(parser, TOK_IN)) {
+            op = parser->current.type;
+            advance_tok(parser);
+        } else if (check(parser, TOK_NOT)) {
+            NovaToken not_tok = parser->current;
+            advance_tok(parser);
+            if (check(parser, TOK_IN)) {
+                advance_tok(parser);
+                op = TOK_NOT; /* represents 'not in' */
+            } else {
+                error_at(parser, &not_tok, "Unexpected 'not' in comparison expression");
+                for (int i = 0; i < count; i++) free_expr(operands[i]);
+                free(operands);
+                free(ops);
+                free_expr(first);
+                return NULL;
+            }
+        } else {
+            break;
+        }
+
         NovaExpr* right = parse_term(parser);
         if (!right) {
-            free_expr(expr);
+            for (int i = 0; i < count; i++) free_expr(operands[i]);
+            free(operands);
+            free(ops);
+            free_expr(first);
             return NULL;
         }
+
+        if (count == 0) {
+            cap = 4;
+            operands = (NovaExpr**)calloc((size_t)cap, sizeof(NovaExpr*));
+            ops = (NovaTokenType*)calloc((size_t)(cap - 1), sizeof(NovaTokenType));
+            if (!operands || !ops) {
+                parser->had_error = 1;
+                free(operands);
+                free(ops);
+                free_expr(right);
+                free_expr(first);
+                return NULL;
+            }
+            operands[0] = first;
+            operands[1] = right;
+            ops[0] = op;
+            count = 2;
+        } else {
+            if (count >= cap) {
+                int next_cap = next_grown_capacity(cap, 4);
+                if (next_cap < 0) {
+                    parser->had_error = 1;
+                    for (int i = 0; i < count; i++) free_expr(operands[i]);
+                    free(operands);
+                    free(ops);
+                    free_expr(right);
+                    return NULL;
+                }
+                NovaExpr** next_ops_expr = (NovaExpr**)realloc(
+                    operands, sizeof(NovaExpr*) * (size_t)next_cap);
+                NovaTokenType* next_ops = (NovaTokenType*)realloc(
+                    ops, sizeof(NovaTokenType) * (size_t)(next_cap - 1));
+                if (!next_ops_expr || !next_ops) {
+                    parser->had_error = 1;
+                    if (next_ops_expr) operands = next_ops_expr;
+                    if (next_ops) ops = next_ops;
+                    for (int i = 0; i < count; i++) free_expr(operands[i]);
+                    free(operands);
+                    free(ops);
+                    free_expr(right);
+                    return NULL;
+                }
+                operands = next_ops_expr;
+                ops = next_ops;
+                cap = next_cap;
+            }
+            ops[count - 1] = op;
+            operands[count] = right;
+            count++;
+        }
+    }
+
+    if (count == 0) {
+        return first;
+    }
+
+    if (count == 2) {
+        NovaExpr* left = operands[0];
+        NovaExpr* right = operands[1];
+        NovaTokenType op = ops[0];
+        int line = left->line;
+        free(operands);
+        free(ops);
+
+        if (op == TOK_NOT) {
+            NovaExpr* bin = new_expr(EXPR_BINARY, line);
+            if (!bin) {
+                parser->had_error = 1;
+                free_expr(left);
+                free_expr(right);
+                return NULL;
+            }
+            bin->as.binary.op = TOK_IN;
+            bin->as.binary.left = left;
+            bin->as.binary.right = right;
+
+            NovaExpr* negated = new_expr(EXPR_UNARY, line);
+            if (!negated) {
+                parser->had_error = 1;
+                free_expr(bin);
+                return NULL;
+            }
+            negated->as.unary.op = TOK_NOT;
+            negated->as.unary.right = bin;
+            return negated;
+        }
+
         NovaExpr* bin = new_expr(EXPR_BINARY, line);
         if (!bin) {
             parser->had_error = 1;
-            free_expr(expr);
+            free_expr(left);
             free_expr(right);
             return NULL;
         }
         bin->as.binary.op = op;
-        bin->as.binary.left = expr;
+        bin->as.binary.left = left;
         bin->as.binary.right = right;
-        expr = bin;
+        return bin;
     }
-    return expr;
+
+    NovaExpr* chain = new_expr(EXPR_CHAINED_CMP, first->line);
+    if (!chain) {
+        parser->had_error = 1;
+        for (int i = 0; i < count; i++) free_expr(operands[i]);
+        free(operands);
+        free(ops);
+        return NULL;
+    }
+    chain->as.chained_cmp.operands = operands;
+    chain->as.chained_cmp.ops = ops;
+    chain->as.chained_cmp.count = count;
+    return chain;
 }
 
 static NovaExpr* parse_term(NovaParser* parser) {
@@ -876,6 +1004,7 @@ static NovaStmt* parse_make_func(NovaParser* parser) {
         return NULL;
     }
     if (!check(parser, TOK_RPAREN)) {
+        int seen_default = 0;
         do {
             consume(parser, TOK_IDENT, "Expected parameter name");
             if (parser->had_error) {
@@ -899,7 +1028,12 @@ static NovaStmt* parse_make_func(NovaParser* parser) {
             if (next_lens) {
                 stmt->as.func_def.param_lengths = next_lens;
             }
-            if (!next_params || !next_lens) {
+            NovaExpr** next_defaults = (NovaExpr**)realloc(
+                stmt->as.func_def.default_values, sizeof(NovaExpr*) * (size_t)(idx + 1));
+            if (next_defaults) {
+                stmt->as.func_def.default_values = next_defaults;
+            }
+            if (!next_params || !next_lens || !next_defaults) {
                 parser->had_error = 1;
                 nova_free_stmt(stmt);
                 return NULL;
@@ -913,6 +1047,25 @@ static NovaStmt* parse_make_func(NovaParser* parser) {
             }
             stmt->as.func_def.params[idx] = param_copy;
             stmt->as.func_def.param_lengths[idx] = param.length;
+            stmt->as.func_def.default_values[idx] = NULL;
+
+            if (match_tok(parser, TOK_ASSIGN)) {
+                seen_default = 1;
+                NovaExpr* def_expr = parse_expr(parser);
+                if (!def_expr || parser->had_error) {
+                    free_expr(def_expr);
+                    stmt->as.func_def.param_count++;
+                    nova_free_stmt(stmt);
+                    return NULL;
+                }
+                stmt->as.func_def.default_values[idx] = def_expr;
+            } else if (seen_default) {
+                error_at(parser, &param, "Non-default parameter follows default parameter");
+                stmt->as.func_def.param_count++;
+                nova_free_stmt(stmt);
+                return NULL;
+            }
+
             stmt->as.func_def.param_count++;
         } while (match_tok(parser, TOK_COMMA));
     }
@@ -1015,7 +1168,6 @@ static NovaStmt* parse_simple_or_assign(NovaParser* parser) {
             free_expr(value);
             return NULL;
         }
-        /* Transfer owned name pointer from EXPR_VAR to STMT_ASSIGN */
         assign->as.assign.name_start = expr->as.ident.start;
         assign->as.assign.name_length = expr->as.ident.length;
         expr->as.ident.start = NULL;
@@ -1192,6 +1344,14 @@ static void print_expr(const NovaExpr* expr) {
             print_expr(expr->as.binary.right);
             printf(")");
             break;
+        case EXPR_CHAINED_CMP:
+            printf("(");
+            for (int i = 0; i < expr->as.chained_cmp.count; i++) {
+                if (i > 0) printf(" op:%d ", (int)expr->as.chained_cmp.ops[i - 1]);
+                print_expr(expr->as.chained_cmp.operands[i]);
+            }
+            printf(")");
+            break;
         case EXPR_CALL:
             print_expr(expr->as.call.callee);
             printf("(");
@@ -1286,6 +1446,10 @@ static void print_stmt(const NovaStmt* stmt, int indent) {
             for (int i = 0; i < stmt->as.func_def.param_count; i++) {
                 if (i > 0) printf(", ");
                 printf("%.*s", stmt->as.func_def.param_lengths[i], stmt->as.func_def.params[i]);
+                if (stmt->as.func_def.default_values && stmt->as.func_def.default_values[i]) {
+                    printf("=");
+                    print_expr(stmt->as.func_def.default_values[i]);
+                }
             }
             printf("):\n");
             print_stmt(stmt->as.func_def.body, indent + 2);
@@ -1337,6 +1501,16 @@ static void free_expr(NovaExpr* expr) {
         case EXPR_BINARY:
             free_expr(expr->as.binary.left);
             free_expr(expr->as.binary.right);
+            break;
+        case EXPR_CHAINED_CMP:
+            for (int i = 0; i < expr->as.chained_cmp.count; i++) {
+                free_expr(expr->as.chained_cmp.operands[i]);
+            }
+            free(expr->as.chained_cmp.operands);
+            free(expr->as.chained_cmp.ops);
+            expr->as.chained_cmp.operands = NULL;
+            expr->as.chained_cmp.ops = NULL;
+            expr->as.chained_cmp.count = 0;
             break;
         case EXPR_CALL:
             free_expr(expr->as.call.callee);
@@ -1401,13 +1575,16 @@ void nova_free_stmt(NovaStmt* stmt) {
             break;
         case STMT_FUNC_DEF:
             free((void*)stmt->as.func_def.name_start);
-            stmt->as.func_def.name_start = NULL;
             stmt->as.func_def.name_length = 0;
             for (int i = 0; i < stmt->as.func_def.param_count; i++) {
                 free((void*)stmt->as.func_def.params[i]);
+                if (stmt->as.func_def.default_values) {
+                    free_expr(stmt->as.func_def.default_values[i]);
+                }
             }
             free(stmt->as.func_def.params);
             free(stmt->as.func_def.param_lengths);
+            free(stmt->as.func_def.default_values);
             nova_free_stmt(stmt->as.func_def.body);
             break;
         case STMT_BLOCK:

@@ -25,6 +25,46 @@ static void runtime_error(NovaEvaluator* eval, int line, const char* msg);
 static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr);
 static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt);
 
+static NovaValue string_unescape_val(const char* src, int len) {
+    if (!src || len <= 0) {
+        return nova_val_string_n("", 0);
+    }
+
+    char* buf = (char*)malloc((size_t)len + 1);
+    if (!buf) {
+        return nova_val_none();
+    }
+
+    int out_len = 0;
+    for (int i = 0; i < len; i++) {
+        char c = src[i];
+        if (c == '\\' && i + 1 < len) {
+            char next = src[++i];
+            switch (next) {
+                case 'n':  buf[out_len++] = '\n'; break;
+                case 't':  buf[out_len++] = '\t'; break;
+                case 'r':  buf[out_len++] = '\r'; break;
+                case '\\': buf[out_len++] = '\\'; break;
+                case '"':  buf[out_len++] = '"';  break;
+                case '0':  buf[out_len++] = '\0'; break;
+                default:
+                    buf[out_len++] = next;
+                    break;
+            }
+        } else {
+            buf[out_len++] = c;
+        }
+    }
+    buf[out_len] = '\0';
+
+    NovaValue out;
+    memset(&out, 0, sizeof(out));
+    out.kind = VAL_STRING;
+    out.as.string_val.chars = buf;
+    out.as.string_val.length = out_len;
+    return out;
+}
+
 static NovaValue string_concat_val(const char* a, int a_len, const char* b, int b_len) {
     if (a_len < 0) a_len = 0;
     if (b_len < 0) b_len = 0;
@@ -893,6 +933,116 @@ static const char* type_name_of_value(NovaValue v) {
     return "none";
 }
 
+static int eval_cmp_step(NovaEvaluator* eval, NovaTokenType op,
+                         NovaValue left, NovaValue right, int line, int* out_bool) {
+    if (op == TOK_EQ) {
+        *out_bool = values_equal(left, right);
+        return 1;
+    }
+    if (op == TOK_NEQ) {
+        *out_bool = !values_equal(left, right);
+        return 1;
+    }
+    if (op == TOK_IN) {
+        if (right.kind == VAL_LIST) {
+            *out_bool = list_contains_value(right.as.list_val, left);
+            return 1;
+        }
+        if (right.kind == VAL_STRING) {
+            if (left.kind != VAL_STRING) {
+                runtime_error(eval, line, "'in' on a string requires a string left operand");
+                return 0;
+            }
+            *out_bool = string_contains_bytes(
+                right.as.string_val.chars, right.as.string_val.length,
+                left.as.string_val.chars, left.as.string_val.length);
+            return 1;
+        }
+        runtime_error(eval, line, "'in' requires a list or string on the right");
+        return 0;
+    }
+    if (op == TOK_NOT) { /* 'not in' */
+        if (right.kind == VAL_LIST) {
+            *out_bool = !list_contains_value(right.as.list_val, left);
+            return 1;
+        }
+        if (right.kind == VAL_STRING) {
+            if (left.kind != VAL_STRING) {
+                runtime_error(eval, line, "'not in' on a string requires a string left operand");
+                return 0;
+            }
+            *out_bool = !string_contains_bytes(
+                right.as.string_val.chars, right.as.string_val.length,
+                left.as.string_val.chars, left.as.string_val.length);
+            return 1;
+        }
+        runtime_error(eval, line, "'not in' requires a list or string on the right");
+        return 0;
+    }
+    if (op == TOK_LT || op == TOK_LTE || op == TOK_GT || op == TOK_GTE) {
+        if (left.kind != VAL_NUMBER || right.kind != VAL_NUMBER) {
+            runtime_error(eval, line, "Comparison requires numeric operands");
+            return 0;
+        }
+        double a = left.as.number_val;
+        double b = right.as.number_val;
+        if (isnan(a) || isnan(b)) {
+            *out_bool = 0;
+        } else if (op == TOK_LT) {
+            *out_bool = (a < b);
+        } else if (op == TOK_LTE) {
+            *out_bool = (a <= b);
+        } else if (op == TOK_GT) {
+            *out_bool = (a > b);
+        } else {
+            *out_bool = (a >= b);
+        }
+        return 1;
+    }
+    runtime_error(eval, line, "Unsupported comparison operator");
+    return 0;
+}
+
+static NovaValue eval_chained_cmp(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr) {
+    int n = expr->as.chained_cmp.count;
+    if (n < 2) {
+        return nova_val_bool(1);
+    }
+
+    NovaValue cur = eval_expr(eval, env, expr->as.chained_cmp.operands[0]);
+    if (eval->had_error) {
+        nova_free_value(&cur);
+        return nova_val_none();
+    }
+
+    int all_true = 1;
+    for (int i = 0; i < n - 1; i++) {
+        NovaValue next = eval_expr(eval, env, expr->as.chained_cmp.operands[i + 1]);
+        if (eval->had_error) {
+            nova_free_value(&next);
+            nova_free_value(&cur);
+            return nova_val_none();
+        }
+
+        int step_ok = 0;
+        int ok = eval_cmp_step(eval, expr->as.chained_cmp.ops[i], cur, next, expr->line, &step_ok);
+        nova_free_value(&cur);
+        cur = next;
+
+        if (!ok || eval->had_error) {
+            nova_free_value(&cur);
+            return nova_val_none();
+        }
+        if (!step_ok) {
+            all_true = 0;
+            break;
+        }
+    }
+
+    nova_free_value(&cur);
+    return nova_val_bool(all_true);
+}
+
 static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr) {
     NovaTokenType op = expr->as.binary.op;
 
@@ -1073,16 +1223,25 @@ NovaValue nova_call_value(NovaEvaluator* eval, NovaValue callee, int argc, const
     }
 
     const NovaStmt* fn_decl = callee.as.func_val.decl;
-    int expected_params = fn_decl->as.func_def.param_count;
-    if (argc != expected_params) {
-        runtime_error(eval, line, "Argument count mismatch in function call");
+    int param_count = fn_decl->as.func_def.param_count;
+    const char* const* params = fn_decl->as.func_def.params;
+    const int* param_lens = fn_decl->as.func_def.param_lengths;
+    NovaExpr* const* defaults = fn_decl->as.func_def.default_values;
+
+    if (param_count > 0 && (!params || !param_lens)) {
+        runtime_error(eval, line, "Invalid function parameter metadata");
         return nova_val_none();
     }
 
-    const char* const* params = fn_decl->as.func_def.params;
-    const int* param_lens = fn_decl->as.func_def.param_lengths;
-    if (expected_params > 0 && (!params || !param_lens)) {
-        runtime_error(eval, line, "Invalid function parameter metadata");
+    int required_params = 0;
+    for (int i = 0; i < param_count; i++) {
+        if (!defaults || !defaults[i]) {
+            required_params = i + 1;
+        }
+    }
+
+    if (argc < required_params || argc > param_count) {
+        runtime_error(eval, line, "Argument count mismatch in function call");
         return nova_val_none();
     }
 
@@ -1093,10 +1252,24 @@ NovaValue nova_call_value(NovaEvaluator* eval, NovaValue callee, int argc, const
         return nova_val_none();
     }
 
-    for (int i = 0; i < expected_params; i++) {
-        NovaValue arg_copy = (argc > 0 && argv && i < argc) ? nova_clone_value(argv[i]) : nova_val_none();
+    for (int i = 0; i < argc; i++) {
+        NovaValue arg_copy = (argv && i < argc) ? nova_clone_value(argv[i]) : nova_val_none();
         env_set_local(call_env, params[i], param_lens[i], arg_copy);
         nova_free_value(&arg_copy);
+    }
+
+    for (int i = argc; i < param_count; i++) {
+        NovaValue def_val = nova_val_none();
+        if (defaults && defaults[i]) {
+            def_val = eval_expr(eval, call_env, defaults[i]);
+            if (eval->had_error) {
+                nova_free_value(&def_val);
+                nova_env_release(call_env);
+                return nova_val_none();
+            }
+        }
+        env_set_local(call_env, params[i], param_lens[i], def_val);
+        nova_free_value(&def_val);
     }
 
     NovaExecResult body_res = exec_stmt(eval, call_env, fn_decl->as.func_def.body);
@@ -2410,7 +2583,7 @@ static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
         case EXPR_LITERAL_NUMBER:
             return nova_val_number(expr->as.number_val);
         case EXPR_LITERAL_STRING:
-            return nova_val_string_n(expr->as.string_val.start, expr->as.string_val.length);
+            return string_unescape_val(expr->as.string_val.start, expr->as.string_val.length);
         case EXPR_LITERAL_BOOL:
             return nova_val_bool(expr->as.bool_val);
         case EXPR_LITERAL_NONE:
@@ -2514,6 +2687,8 @@ static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
         }
         case EXPR_BINARY:
             return eval_binary(eval, env, expr);
+        case EXPR_CHAINED_CMP:
+            return eval_chained_cmp(eval, env, expr);
         case EXPR_CALL:
             return eval_call(eval, env, expr);
         case EXPR_TERNARY: {
