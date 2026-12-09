@@ -1,0 +1,18 @@
+print("=== string trim / upper / lower ===")
+raw = "  Hello Nova v0.2.5  "
+t = trim(raw)
+print(t)
+print(upper(t))
+print(lower(t))
+
+print("=== slice (list & str) ===")
+print(slice(t, 0, 5))
+print(slice(t, -6))
+nums = [10, 20, 30, 40, 50]
+print(slice(nums, 1, 4))
+print(slice(nums, -2))
+
+print("=== split ===")
+parts = split("a,b,c", ",")
+print(parts)
+print(len(parts))

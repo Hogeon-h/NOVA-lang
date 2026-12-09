@@ -1,4 +1,5 @@
 #include "eval.h"
+#include <ctype.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -477,10 +478,8 @@ static int list_remove_value(NovaList* list, NovaValue needle) {
     return 1;
 }
 
-static NovaList* list_slice(const NovaList* src, long start_raw, long end_raw, int has_end) {
-    if (!src || src->ref_count <= 0) return NULL;
-    long n = src->count;
-
+static void normalize_slice_bounds(long n, long start_raw, long end_raw, int has_end,
+                                   long* out_start, long* out_end) {
     long s = start_raw;
     if (s < 0) s += n;
     if (s < 0) s = 0;
@@ -491,6 +490,15 @@ static NovaList* list_slice(const NovaList* src, long start_raw, long end_raw, i
     if (e < 0) e = 0;
     if (e > n) e = n;
 
+    if (e < s) e = s;
+    *out_start = s;
+    *out_end = e;
+}
+
+static NovaList* list_slice(const NovaList* src, long start_raw, long end_raw, int has_end) {
+    if (!src || src->ref_count <= 0) return NULL;
+    long s = 0, e = 0;
+    normalize_slice_bounds(src->count, start_raw, end_raw, has_end, &s, &e);
     if (e <= s) {
         return list_new(0);
     }
@@ -506,6 +514,93 @@ static NovaList* list_slice(const NovaList* src, long start_raw, long end_raw, i
         }
     }
     return out;
+}
+
+static NovaValue string_slice_val(const char* chars, int len, long start_raw, long end_raw, int has_end) {
+    long s = 0, e = 0;
+    normalize_slice_bounds(len, start_raw, end_raw, has_end, &s, &e);
+    if (e <= s) {
+        return val_string_n("", 0);
+    }
+    const char* base = chars ? (chars + s) : "";
+    return val_string_n(base, (int)(e - s));
+}
+
+static NovaValue string_case_val(const char* chars, int len, int to_upper) {
+    NovaValue out = val_string_n(chars, len);
+    if (out.kind != VAL_STRING || !out.as.string_val.chars) {
+        return out;
+    }
+    for (int i = 0; i < out.as.string_val.length; i++) {
+        unsigned char c = (unsigned char)out.as.string_val.chars[i];
+        out.as.string_val.chars[i] = to_upper ? (char)toupper(c) : (char)tolower(c);
+    }
+    return out;
+}
+
+static NovaValue string_trim_val(const char* chars, int len) {
+    if (!chars || len <= 0) {
+        return val_string_n("", 0);
+    }
+    int start = 0;
+    int end = len;
+    while (start < end && isspace((unsigned char)chars[start])) {
+        start++;
+    }
+    while (end > start && isspace((unsigned char)chars[end - 1])) {
+        end--;
+    }
+    return val_string_n(chars + start, end - start);
+}
+
+static NovaList* string_split_list(const char* src, int src_len, const char* sep, int sep_len) {
+    NovaList* list = list_new(4);
+    if (!list) return NULL;
+
+    const char* s = src ? src : "";
+    if (sep_len <= 0) {
+        for (int i = 0; i < src_len; i++) {
+            NovaValue part = val_string_n(s + i, 1);
+            if (!list_append(list, part)) {
+                nova_free_value(&part);
+                list_release(list);
+                return NULL;
+            }
+            nova_free_value(&part);
+        }
+        return list;
+    }
+
+    int pos = 0;
+    while (pos <= src_len) {
+        int found = -1;
+        for (int i = pos; i <= src_len - sep_len; i++) {
+            if (memcmp(s + i, sep, (size_t)sep_len) == 0) {
+                found = i;
+                break;
+            }
+        }
+        if (found < 0) {
+            NovaValue part = val_string_n(s + pos, src_len - pos);
+            if (!list_append(list, part)) {
+                nova_free_value(&part);
+                list_release(list);
+                return NULL;
+            }
+            nova_free_value(&part);
+            break;
+        }
+        NovaValue part = val_string_n(s + pos, found - pos);
+        if (!list_append(list, part)) {
+            nova_free_value(&part);
+            list_release(list);
+            return NULL;
+        }
+        nova_free_value(&part);
+        pos = found + sep_len;
+    }
+
+    return list;
 }
 
 static int string_contains_bytes(const char* hay, int hay_len, const char* needle, int needle_len) {
@@ -956,7 +1051,7 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
         return res;
     }
 
-    /* Built-in: slice(list, start[, end]) */
+    /* Built-in: slice(list_or_str, start[, end]) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 5 &&
         strncmp(expr->as.call.callee->as.ident.start, "slice", 5) == 0) {
@@ -991,8 +1086,11 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
         }
 
         NovaValue res = val_none();
-        if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
-            runtime_error(eval, expr->line, "slice() first argument must be a list");
+        int is_list = (target.kind == VAL_LIST && target.as.list_val && target.as.list_val->ref_count > 0);
+        int is_str = (target.kind == VAL_STRING);
+
+        if (!is_list && !is_str) {
+            runtime_error(eval, expr->line, "slice() first argument must be a list or string");
         } else if (start_val.kind != VAL_NUMBER || (argc == 3 && end_val.kind != VAL_NUMBER)) {
             runtime_error(eval, expr->line, "slice() start and end must be numbers");
         } else {
@@ -1008,13 +1106,16 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
 
             if (!valid) {
                 runtime_error(eval, expr->line, "slice() indices must be integers");
-            } else {
+            } else if (is_list) {
                 NovaList* sliced = list_slice(target.as.list_val, s_idx, e_idx, argc == 3);
                 if (!sliced) {
                     runtime_error(eval, expr->line, "Out of memory slicing list");
                 } else {
                     res = val_list_take(sliced);
                 }
+            } else {
+                res = string_slice_val(target.as.string_val.chars, target.as.string_val.length,
+                                       s_idx, e_idx, argc == 3);
             }
         }
 
@@ -1022,6 +1123,92 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             nova_free_value(&end_val);
         }
         nova_free_value(&start_val);
+        nova_free_value(&target);
+        return res;
+    }
+
+    /* Built-in: upper(str) / lower(str) */
+    if (expr->as.call.callee->kind == EXPR_VAR &&
+        expr->as.call.callee->as.ident.length == 5 &&
+        (strncmp(expr->as.call.callee->as.ident.start, "upper", 5) == 0 ||
+         strncmp(expr->as.call.callee->as.ident.start, "lower", 5) == 0)) {
+        const char* fn_name = expr->as.call.callee->as.ident.start;
+        int to_upper = (strncmp(fn_name, "upper", 5) == 0);
+        if (expr->as.call.arg_count != 1) {
+            runtime_error(eval, expr->line, to_upper ? "upper() takes 1 argument" : "lower() takes 1 argument");
+            return val_none();
+        }
+        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        if (eval->had_error) {
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue res = val_none();
+        if (target.kind != VAL_STRING) {
+            runtime_error(eval, expr->line, to_upper ? "upper() requires a string" : "lower() requires a string");
+        } else {
+            res = string_case_val(target.as.string_val.chars, target.as.string_val.length, to_upper);
+        }
+        nova_free_value(&target);
+        return res;
+    }
+
+    /* Built-in: trim(str) */
+    if (expr->as.call.callee->kind == EXPR_VAR &&
+        expr->as.call.callee->as.ident.length == 4 &&
+        strncmp(expr->as.call.callee->as.ident.start, "trim", 4) == 0) {
+        if (expr->as.call.arg_count != 1) {
+            runtime_error(eval, expr->line, "trim() takes 1 argument");
+            return val_none();
+        }
+        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        if (eval->had_error) {
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue res = val_none();
+        if (target.kind != VAL_STRING) {
+            runtime_error(eval, expr->line, "trim() requires a string");
+        } else {
+            res = string_trim_val(target.as.string_val.chars, target.as.string_val.length);
+        }
+        nova_free_value(&target);
+        return res;
+    }
+
+    /* Built-in: split(str, sep) */
+    if (expr->as.call.callee->kind == EXPR_VAR &&
+        expr->as.call.callee->as.ident.length == 5 &&
+        strncmp(expr->as.call.callee->as.ident.start, "split", 5) == 0) {
+        if (expr->as.call.arg_count != 2) {
+            runtime_error(eval, expr->line, "split() takes 2 arguments");
+            return val_none();
+        }
+        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        if (eval->had_error) {
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue sep = eval_expr(eval, env, expr->as.call.args[1]);
+        if (eval->had_error) {
+            nova_free_value(&sep);
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue res = val_none();
+        if (target.kind != VAL_STRING || sep.kind != VAL_STRING) {
+            runtime_error(eval, expr->line, "split() requires two strings");
+        } else {
+            NovaList* parts = string_split_list(
+                target.as.string_val.chars, target.as.string_val.length,
+                sep.as.string_val.chars, sep.as.string_val.length);
+            if (!parts) {
+                runtime_error(eval, expr->line, "Out of memory splitting string");
+            } else {
+                res = val_list_take(parts);
+            }
+        }
+        nova_free_value(&sep);
         nova_free_value(&target);
         return res;
     }
