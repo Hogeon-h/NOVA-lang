@@ -183,6 +183,25 @@ static int list_append(NovaList* list, NovaValue item) {
     return 1;
 }
 
+static int list_insert_at(NovaList* list, int idx, NovaValue item) {
+    if (!list || list->ref_count <= 0 || idx < 0 || idx > list->count) return 0;
+    if (list->count >= list->capacity) {
+        int next_cap = list->capacity == 0 ? 4 : list->capacity * 2;
+        NovaValue* next_items = (NovaValue*)realloc(
+            list->items, sizeof(NovaValue) * (size_t)next_cap);
+        if (!next_items) return 0;
+        list->items = next_items;
+        list->capacity = next_cap;
+    }
+    if (idx < list->count) {
+        memmove(&list->items[idx + 1], &list->items[idx],
+                sizeof(NovaValue) * (size_t)(list->count - idx));
+    }
+    list->items[idx] = clone_value(item);
+    list->count++;
+    return 1;
+}
+
 static void list_clear_items(NovaList* list) {
     if (!list || list->ref_count <= 0) return;
     for (int i = 0; i < list->count; i++) {
@@ -434,6 +453,16 @@ static int list_contains_value(const NovaList* list, NovaValue needle) {
         }
     }
     return 0;
+}
+
+static int list_find_index(const NovaList* list, NovaValue needle) {
+    if (!list || list->ref_count <= 0) return -1;
+    for (int i = 0; i < list->count; i++) {
+        if (values_equal(needle, list->items[i])) {
+            return i;
+        }
+    }
+    return -1;
 }
 
 static int string_contains_bytes(const char* hay, int hay_len, const char* needle, int needle_len) {
@@ -772,6 +801,86 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
         return res;
     }
 
+    /* Built-in: insert(list, index, value) */
+    if (expr->as.call.callee->kind == EXPR_VAR &&
+        expr->as.call.callee->as.ident.length == 6 &&
+        strncmp(expr->as.call.callee->as.ident.start, "insert", 6) == 0) {
+        if (expr->as.call.arg_count != 3) {
+            runtime_error(eval, expr->line, "insert() takes exactly 3 arguments");
+            return val_none();
+        }
+        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        if (eval->had_error) {
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue idx_val = eval_expr(eval, env, expr->as.call.args[1]);
+        if (eval->had_error) {
+            nova_free_value(&idx_val);
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue item = eval_expr(eval, env, expr->as.call.args[2]);
+        if (eval->had_error) {
+            nova_free_value(&item);
+            nova_free_value(&idx_val);
+            nova_free_value(&target);
+            return val_none();
+        }
+
+        if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
+            runtime_error(eval, expr->line, "insert() first argument must be a list");
+        } else if (idx_val.kind != VAL_NUMBER) {
+            runtime_error(eval, expr->line, "insert() index must be a number");
+        } else {
+            double raw = idx_val.as.number_val;
+            long idx = (long)trunc(raw);
+            NovaList* list = target.as.list_val;
+            if (fabs(raw - (double)idx) >= 1e-12 || idx < 0 || idx > list->count) {
+                runtime_error(eval, expr->line, "insert() index out of range");
+            } else if (!list_insert_at(list, (int)idx, item)) {
+                runtime_error(eval, expr->line, "Out of memory inserting into list");
+            }
+        }
+
+        nova_free_value(&item);
+        nova_free_value(&idx_val);
+        nova_free_value(&target);
+        return val_none();
+    }
+
+    /* Built-in: index(list, value) */
+    if (expr->as.call.callee->kind == EXPR_VAR &&
+        expr->as.call.callee->as.ident.length == 5 &&
+        strncmp(expr->as.call.callee->as.ident.start, "index", 5) == 0) {
+        if (expr->as.call.arg_count != 2) {
+            runtime_error(eval, expr->line, "index() takes exactly 2 arguments");
+            return val_none();
+        }
+        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        if (eval->had_error) {
+            nova_free_value(&target);
+            return val_none();
+        }
+        NovaValue item = eval_expr(eval, env, expr->as.call.args[1]);
+        if (eval->had_error) {
+            nova_free_value(&item);
+            nova_free_value(&target);
+            return val_none();
+        }
+
+        NovaValue res = val_none();
+        if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
+            runtime_error(eval, expr->line, "index() first argument must be a list");
+        } else {
+            res = val_number((double)list_find_index(target.as.list_val, item));
+        }
+
+        nova_free_value(&item);
+        nova_free_value(&target);
+        return res;
+    }
+
     /* Built-in: range(stop) / range(start, stop) / range(start, stop, step) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 5 &&
@@ -870,6 +979,44 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
         }
 
         return val_list_take(list);
+    }
+
+    /* Built-in: xor(a, b) */
+    if (expr->as.call.callee->kind == EXPR_VAR &&
+        expr->as.call.callee->as.ident.length == 3 &&
+        strncmp(expr->as.call.callee->as.ident.start, "xor", 3) == 0) {
+        if (expr->as.call.arg_count != 2) {
+            runtime_error(eval, expr->line, "xor() takes exactly 2 arguments");
+            return val_none();
+        }
+
+        NovaValue a = eval_expr(eval, env, expr->as.call.args[0]);
+        if (eval->had_error) {
+            nova_free_value(&a);
+            return val_none();
+        }
+
+        NovaValue b = eval_expr(eval, env, expr->as.call.args[1]);
+        if (eval->had_error) {
+            nova_free_value(&b);
+            nova_free_value(&a);
+            return val_none();
+        }
+
+        NovaValue res = val_none();
+        if (a.kind == VAL_BOOL && b.kind == VAL_BOOL) {
+            res = val_bool((a.as.bool_val ? 1 : 0) != (b.as.bool_val ? 1 : 0));
+        } else if (a.kind == VAL_NUMBER && b.kind == VAL_NUMBER) {
+            long ia = (long)trunc(a.as.number_val);
+            long ib = (long)trunc(b.as.number_val);
+            res = val_number((double)(ia ^ ib));
+        } else {
+            runtime_error(eval, expr->line, "xor() requires two booleans or two numbers");
+        }
+
+        nova_free_value(&b);
+        nova_free_value(&a);
+        return res;
     }
 
     NovaValue callee = eval_expr(eval, env, expr->as.call.callee);
