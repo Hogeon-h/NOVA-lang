@@ -1,0 +1,286 @@
+#include "mem.h"
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+
+NovaValue nova_val_none(void) {
+    NovaValue v;
+    memset(&v, 0, sizeof(v));
+    v.kind = VAL_NONE;
+    return v;
+}
+
+NovaValue nova_val_bool(int b) {
+    NovaValue v;
+    memset(&v, 0, sizeof(v));
+    v.kind = VAL_BOOL;
+    v.as.bool_val = b ? 1 : 0;
+    return v;
+}
+
+NovaValue nova_val_number(double n) {
+    NovaValue v;
+    memset(&v, 0, sizeof(v));
+    v.kind = VAL_NUMBER;
+    v.as.number_val = n;
+    return v;
+}
+
+NovaValue nova_val_string_n(const char* src, int len) {
+    NovaValue v;
+    memset(&v, 0, sizeof(v));
+    if (len < 0) len = 0;
+    v.kind = VAL_STRING;
+    v.as.string_val.length = len;
+    v.as.string_val.chars = (char*)malloc((size_t)len + 1);
+    if (!v.as.string_val.chars) {
+        v.kind = VAL_NONE;
+        v.as.string_val.length = 0;
+        return v;
+    }
+    if (len > 0 && src != NULL) {
+        memcpy(v.as.string_val.chars, src, (size_t)len);
+    }
+    v.as.string_val.chars[len] = '\0';
+    return v;
+}
+
+NovaValue nova_val_list_take(NovaList* list) {
+    NovaValue v;
+    memset(&v, 0, sizeof(v));
+    if (!list) {
+        v.kind = VAL_NONE;
+        return v;
+    }
+    v.kind = VAL_LIST;
+    v.as.list_val = list;
+    return v;
+}
+
+NovaValue nova_val_func(const NovaStmt* decl, NovaEnv* closure) {
+    NovaValue v;
+    memset(&v, 0, sizeof(v));
+    v.kind = VAL_FUNC;
+    v.as.func_val.decl = decl;
+    v.as.func_val.closure = nova_env_retain(closure);
+    if (decl) {
+        ((NovaStmt*)decl)->ref_count++;
+    }
+    return v;
+}
+
+NovaValue nova_clone_value(NovaValue src) {
+    if (src.kind == VAL_STRING) {
+        return nova_val_string_n(src.as.string_val.chars, src.as.string_val.length);
+    }
+    if (src.kind == VAL_LIST) {
+        NovaValue out = src;
+        out.as.list_val = nova_list_retain(src.as.list_val);
+        if (!out.as.list_val) {
+            out.kind = VAL_NONE;
+        }
+        return out;
+    }
+    if (src.kind == VAL_FUNC) {
+        if (src.as.func_val.decl) {
+            ((NovaStmt*)src.as.func_val.decl)->ref_count++;
+        }
+        nova_env_retain(src.as.func_val.closure);
+    }
+    return src;
+}
+
+void nova_free_value(NovaValue* val) {
+    if (!val) return;
+    if (val->kind == VAL_STRING) {
+        free(val->as.string_val.chars);
+        val->as.string_val.chars = NULL;
+        val->as.string_val.length = 0;
+    } else if (val->kind == VAL_LIST) {
+        nova_list_release(val->as.list_val);
+        val->as.list_val = NULL;
+    } else if (val->kind == VAL_FUNC) {
+        nova_free_stmt((NovaStmt*)val->as.func_val.decl);
+        nova_env_release(val->as.func_val.closure);
+        val->as.func_val.decl = NULL;
+        val->as.func_val.closure = NULL;
+    }
+    val->kind = VAL_NONE;
+}
+
+NovaList* nova_list_new(int initial_capacity) {
+    if (initial_capacity < 0) initial_capacity = 0;
+    NovaList* list = (NovaList*)calloc(1, sizeof(NovaList));
+    if (!list) return NULL;
+    list->ref_count = 1;
+    list->count = 0;
+    list->capacity = initial_capacity;
+    if (initial_capacity > 0) {
+        list->items = (NovaValue*)calloc((size_t)initial_capacity, sizeof(NovaValue));
+        if (!list->items) {
+            free(list);
+            return NULL;
+        }
+    }
+    return list;
+}
+
+NovaList* nova_list_retain(NovaList* list) {
+    if (!list || list->ref_count <= 0) return NULL;
+    if (list->ref_count == INT_MAX) return NULL;
+    list->ref_count++;
+    return list;
+}
+
+void nova_list_release(NovaList* list) {
+    if (!list || list->ref_count <= 0) return;
+    list->ref_count--;
+    if (list->ref_count > 0) {
+        return;
+    }
+
+    NovaValue* items = list->items;
+    int count = list->count;
+    list->items = NULL;
+    list->count = 0;
+    list->capacity = 0;
+
+    for (int i = 0; i < count; i++) {
+        nova_free_value(&items[i]);
+    }
+    free(items);
+    free(list);
+}
+
+int nova_list_append(NovaList* list, NovaValue item) {
+    if (!list || list->ref_count <= 0) return 0;
+    if (list->count >= list->capacity) {
+        int next_cap = list->capacity == 0 ? 4 : list->capacity * 2;
+        if (next_cap < list->capacity) return 0;
+        NovaValue* next_items = (NovaValue*)realloc(
+            list->items, sizeof(NovaValue) * (size_t)next_cap);
+        if (!next_items) return 0;
+        list->items = next_items;
+        list->capacity = next_cap;
+    }
+    list->items[list->count] = nova_clone_value(item);
+    list->count++;
+    return 1;
+}
+
+int nova_list_insert_at(NovaList* list, int idx, NovaValue item) {
+    if (!list || list->ref_count <= 0 || idx < 0 || idx > list->count) return 0;
+    if (list->count >= list->capacity) {
+        int next_cap = list->capacity == 0 ? 4 : list->capacity * 2;
+        if (next_cap < list->capacity) return 0;
+        NovaValue* next_items = (NovaValue*)realloc(
+            list->items, sizeof(NovaValue) * (size_t)next_cap);
+        if (!next_items) return 0;
+        list->items = next_items;
+        list->capacity = next_cap;
+    }
+    if (idx < list->count) {
+        memmove(&list->items[idx + 1], &list->items[idx],
+                sizeof(NovaValue) * (size_t)(list->count - idx));
+    }
+    list->items[idx] = nova_clone_value(item);
+    list->count++;
+    return 1;
+}
+
+void nova_list_clear_items(NovaList* list) {
+    if (!list || list->ref_count <= 0) return;
+    for (int i = 0; i < list->count; i++) {
+        nova_free_value(&list->items[i]);
+    }
+    list->count = 0;
+}
+
+int nova_list_detach_for_mutation(NovaList** list_ptr) {
+    if (!list_ptr || !*list_ptr || (*list_ptr)->ref_count <= 0) return 0;
+    NovaList* cur = *list_ptr;
+    if (cur->ref_count == 1) {
+        return 1;
+    }
+
+    int cap = cur->count > cur->capacity ? cur->count : cur->capacity;
+    NovaList* copy = nova_list_new(cap);
+    if (!copy) return 0;
+
+    for (int i = 0; i < cur->count; i++) {
+        if (!nova_list_append(copy, cur->items[i])) {
+            nova_list_release(copy);
+            return 0;
+        }
+    }
+
+    nova_list_release(cur);
+    *list_ptr = copy;
+    return 1;
+}
+
+NovaEnv* nova_env_retain(NovaEnv* env) {
+    if (!env || env->ref_count <= 0) return NULL;
+    if (env->ref_count == INT_MAX) return NULL;
+    env->ref_count++;
+    return env;
+}
+
+void nova_env_clear_entries(NovaEnv* env) {
+    if (!env) return;
+
+    char** names = env->names;
+    NovaValue* values = env->values;
+    int count = env->count;
+
+    env->names = NULL;
+    env->values = NULL;
+    env->count = 0;
+    env->capacity = 0;
+
+    for (int i = 0; i < count; i++) {
+        free(names[i]);
+        nova_free_value(&values[i]);
+    }
+    free(names);
+    free(values);
+}
+
+static void nova_env_dispose(NovaEnv* env) {
+    if (!env) return;
+
+    NovaEnv* parent = env->parent;
+    env->parent = NULL;
+
+    nova_env_clear_entries(env);
+    free(env);
+
+    nova_env_release(parent);
+}
+
+void nova_env_release(NovaEnv* env) {
+    if (!env || env->ref_count <= 0) return;
+    env->ref_count--;
+    if (env->ref_count == 0) {
+        nova_env_dispose(env);
+    }
+}
+
+NovaEnv* nova_env_new(NovaEnv* parent) {
+    NovaEnv* env = (NovaEnv*)calloc(1, sizeof(NovaEnv));
+    if (!env) return NULL;
+    env->parent = nova_env_retain(parent);
+    env->ref_count = 1;
+    return env;
+}
+
+char* nova_dup_n(const char* s, int len) {
+    if (len < 0) len = 0;
+    char* out = (char*)malloc((size_t)len + 1);
+    if (!out) return NULL;
+    if (len > 0 && s != NULL) {
+        memcpy(out, s, (size_t)len);
+    }
+    out[len] = '\0';
+    return out;
+}

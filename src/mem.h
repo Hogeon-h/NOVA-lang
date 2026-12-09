@@ -1,0 +1,31 @@
+#ifndef NOVA_MEM_H
+#define NOVA_MEM_H
+
+#include "eval.h"
+
+NovaValue nova_val_none(void);
+NovaValue nova_val_bool(int b);
+NovaValue nova_val_number(double n);
+NovaValue nova_val_string_n(const char* src, int len);
+NovaValue nova_val_list_take(NovaList* list);
+NovaValue nova_val_func(const NovaStmt* decl, NovaEnv* closure);
+
+NovaValue nova_clone_value(NovaValue src);
+void nova_free_value(NovaValue* val);
+
+NovaList* nova_list_new(int initial_capacity);
+NovaList* nova_list_retain(NovaList* list);
+void nova_list_release(NovaList* list);
+int nova_list_append(NovaList* list, NovaValue item);
+int nova_list_insert_at(NovaList* list, int idx, NovaValue item);
+void nova_list_clear_items(NovaList* list);
+int nova_list_detach_for_mutation(NovaList** list_ptr);
+
+NovaEnv* nova_env_new(NovaEnv* parent);
+NovaEnv* nova_env_retain(NovaEnv* env);
+void nova_env_release(NovaEnv* env);
+void nova_env_clear_entries(NovaEnv* env);
+
+char* nova_dup_n(const char* s, int len);
+
+#endif
