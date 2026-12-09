@@ -477,6 +477,37 @@ static int list_remove_value(NovaList* list, NovaValue needle) {
     return 1;
 }
 
+static NovaList* list_slice(const NovaList* src, long start_raw, long end_raw, int has_end) {
+    if (!src || src->ref_count <= 0) return NULL;
+    long n = src->count;
+
+    long s = start_raw;
+    if (s < 0) s += n;
+    if (s < 0) s = 0;
+    if (s > n) s = n;
+
+    long e = has_end ? end_raw : n;
+    if (e < 0) e += n;
+    if (e < 0) e = 0;
+    if (e > n) e = n;
+
+    if (e <= s) {
+        return list_new(0);
+    }
+
+    int cap = (int)(e - s);
+    NovaList* out = list_new(cap);
+    if (!out) return NULL;
+
+    for (long i = s; i < e; i++) {
+        if (!list_append(out, src->items[i])) {
+            list_release(out);
+            return NULL;
+        }
+    }
+    return out;
+}
+
 static int string_contains_bytes(const char* hay, int hay_len, const char* needle, int needle_len) {
     if (needle_len <= 0) return 1;
     if (!hay || !needle || hay_len < needle_len) return 0;
@@ -921,6 +952,76 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
         }
 
         nova_free_value(&item);
+        nova_free_value(&target);
+        return res;
+    }
+
+    /* Built-in: slice(list, start[, end]) */
+    if (expr->as.call.callee->kind == EXPR_VAR &&
+        expr->as.call.callee->as.ident.length == 5 &&
+        strncmp(expr->as.call.callee->as.ident.start, "slice", 5) == 0) {
+        int argc = expr->as.call.arg_count;
+        if (argc < 2 || argc > 3) {
+            runtime_error(eval, expr->line, "slice() takes 2 or 3 arguments");
+            return val_none();
+        }
+
+        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        if (eval->had_error) {
+            nova_free_value(&target);
+            return val_none();
+        }
+
+        NovaValue start_val = eval_expr(eval, env, expr->as.call.args[1]);
+        if (eval->had_error) {
+            nova_free_value(&start_val);
+            nova_free_value(&target);
+            return val_none();
+        }
+
+        NovaValue end_val = val_none();
+        if (argc == 3) {
+            end_val = eval_expr(eval, env, expr->as.call.args[2]);
+            if (eval->had_error) {
+                nova_free_value(&end_val);
+                nova_free_value(&start_val);
+                nova_free_value(&target);
+                return val_none();
+            }
+        }
+
+        NovaValue res = val_none();
+        if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
+            runtime_error(eval, expr->line, "slice() first argument must be a list");
+        } else if (start_val.kind != VAL_NUMBER || (argc == 3 && end_val.kind != VAL_NUMBER)) {
+            runtime_error(eval, expr->line, "slice() start and end must be numbers");
+        } else {
+            double s_raw = start_val.as.number_val;
+            long s_idx = (long)trunc(s_raw);
+            int valid = fabs(s_raw - (double)s_idx) < 1e-12;
+            long e_idx = 0;
+            if (valid && argc == 3) {
+                double e_raw = end_val.as.number_val;
+                e_idx = (long)trunc(e_raw);
+                valid = fabs(e_raw - (double)e_idx) < 1e-12;
+            }
+
+            if (!valid) {
+                runtime_error(eval, expr->line, "slice() indices must be integers");
+            } else {
+                NovaList* sliced = list_slice(target.as.list_val, s_idx, e_idx, argc == 3);
+                if (!sliced) {
+                    runtime_error(eval, expr->line, "Out of memory slicing list");
+                } else {
+                    res = val_list_take(sliced);
+                }
+            }
+        }
+
+        if (argc == 3) {
+            nova_free_value(&end_val);
+        }
+        nova_free_value(&start_val);
         nova_free_value(&target);
         return res;
     }
