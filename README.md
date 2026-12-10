@@ -5,7 +5,7 @@
 
 Built with **C**, NOVA aims to combine simple syntax with a portable runtime and flexible host-engine interoperability.
 
-> **Current Version:** v0.2.10 (Pre-release)
+> **Current Version:** v0.2.11 (Pre-release)
 
 > **Development Status:** NOVA currently supports dynamic typing, functions, closures, keyword arguments, global declarations, lists, strings, control flow, built-in utilities, and C host integration. Its runtime includes reference-counted memory management and Copy-on-Write (CoW) list handling. Development is ongoing, with a focus on runtime stability, memory safety, and language improvements.
 
