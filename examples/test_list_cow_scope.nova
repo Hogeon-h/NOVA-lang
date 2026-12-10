@@ -1,0 +1,50 @@
+# 리스트 변경(push/pop/clear/인덱스 대입)이 바깥 변수에 반영되는지 (global 선언 없이)
+log = []
+
+make add(x):
+    push(log, x)
+
+add("A")
+add("B")
+print(log)
+
+make take():
+    return pop(log)
+
+print(take(), log)
+
+# 함수 안의 함수 (바깥 함수 변수). 참고: 안쪽 함수 정의는 아직 클로저 순환 참조로 LSan 누수가 보고됨 (이 수정과 별개, 예전부터)
+make outer():
+    hist = []
+    make inner(x):
+        push(hist, x)
+    inner(1)
+    inner(2)
+    return hist
+
+print(outer())
+
+make set_first(v):
+    log[0] = v
+
+set_first("Z")
+print(log)
+
+# CoW 는 그대로: 복사본을 바꿔도 원본은 그대로
+src = [1, 2]
+copy = src
+push(copy, 3)
+print(src, copy)
+
+make local_only():
+    tmp = [0]
+    push(tmp, 1)
+    return tmp
+
+print(local_only())
+
+make reset():
+    clear(log)
+
+reset()
+print(log)

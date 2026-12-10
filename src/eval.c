@@ -252,6 +252,14 @@ static int cow_prepare_var_list(NovaEvaluator* eval, NovaEnv* env,
         return 0;
     }
     NovaEnv* write_env = resolve_target_env_for_name(eval, env, name, len);
+    /* `global` 선언이 없으면 변수가 실제로 정의된 env 를 찾아 올라간다 (지역 → 바깥 함수 → 전역).
+       리스트 내용 변경(push/pop/clear/arr[i] = v)은 재할당이 아니므로 Python 처럼 선언 없이도 원래 변수에 반영돼야 한다.
+       지역 env 에 그대로 쓰면 바깥 리스트를 가리는 새 지역 변수가 생기고 변경이 조용히 사라진다 */
+    if (write_env == env && name && len >= 0 && env_find_local(env, name, len) < 0) {
+        NovaEnv* owner = env->parent;
+        while (owner && env_find_local(owner, name, len) < 0) owner = owner->parent;
+        if (owner) write_env = owner;
+    }
     if (write_env && name && len >= 0) {
         env_set_local(write_env, name, len, *target_val);
     }
