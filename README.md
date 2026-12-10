@@ -5,7 +5,7 @@
 
 Built with **C**, NOVA aims to combine simple syntax with a portable runtime and flexible host-engine interoperability.
 
-> **Current Version:** v0.2.10 (Pre-release)
+> **Current Version:** v0.2.11 (Pre-release)
 
 > **Development Status:** NOVA currently supports dynamic typing, functions, closures, keyword arguments, global declarations, lists, strings, control flow, built-in utilities, and C host integration. Its runtime includes reference-counted memory management and Copy-on-Write (CoW) list handling. Development is ongoing, with a focus on runtime stability, memory safety, and language improvements.
 
@@ -21,7 +21,7 @@ Built with **C**, NOVA aims to combine simple syntax with a portable runtime and
 
 ---
 
-## Language Features (v0.2.10)
+## Language Features (v0.2.11)
 
 ### 1. Syntax and Variables
 
@@ -255,3 +255,4 @@ The current focus is improving runtime reliability, strengthening memory managem
 The long-term goal is to provide a readable and flexible scripting language that developers can embed into their own applications and game engines.
 
 **NOVA is open for experimentation, testing, and development contributions.**
+src/parser.c: synchronize_stmt()가 구문 경계나 줄바꿈으로 넘어가지 못하고 제자리에서 Expected expression을 반복 출력하던 무한 루프를 막았고, 블록 내부 문법 오류 뒤 따라 나오던 Unexpected dedent 같은 2차 연쇄 오류도 줄였습니다.

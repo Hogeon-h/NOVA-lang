@@ -946,12 +946,17 @@ static NovaStmt* parse_indented_block(NovaParser* parser) {
         block_add_stmt(parser, block, stmt);
         if (parser->had_error) {
             synchronize_stmt(parser);
+            while (!check(parser, TOK_DEDENT) && !check(parser, TOK_EOF)) {
+                advance_tok(parser);
+            }
             break;
         }
     }
 
     if (!parser->had_error) {
         consume(parser, TOK_DEDENT, "Expected dedent at end of block");
+    } else if (check(parser, TOK_DEDENT)) {
+        advance_tok(parser);
     }
     if (parser->had_error) {
         nova_free_stmt(block);
@@ -1402,7 +1407,9 @@ NovaProgram nova_parse_program(NovaParser* parser) {
             continue;
         }
         if (match_tok(parser, TOK_DEDENT)) {
-            error_at(parser, &parser->previous, "Unexpected dedent");
+            if (!parser->had_error) {
+                error_at(parser, &parser->previous, "Unexpected dedent");
+            }
             continue;
         }
         NovaStmt* stmt = parse_statement(parser);
