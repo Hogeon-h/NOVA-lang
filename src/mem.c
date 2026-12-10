@@ -267,11 +267,34 @@ static void nova_env_dispose(NovaEnv* env) {
     nova_env_release(parent);
 }
 
+/* env 안에 저장된 함수 중 자기 자신(env)을 클로저로 잡고 있는 개수 */
+static int nova_env_self_refs(const NovaEnv* env) {
+    int n = 0;
+    for (int i = 0; i < env->count; i++) {
+        const NovaValue* v = &env->values[i];
+        if (v->kind == VAL_FUNC && v->as.func_val.closure == env) n++;
+    }
+    return n;
+}
+
 void nova_env_release(NovaEnv* env) {
     if (!env || env->ref_count <= 0) return;
     env->ref_count--;
     if (env->ref_count == 0) {
         nova_env_dispose(env);
+        return;
+    }
+    /* 순환 참조 정리: 함수 안에서 정의한 함수(make/lambda)는 자기가 정의된 env 를 클로저로 잡고,
+       그 env 는 그 함수를 변수로 들고 있어서 서로를 붙잡는다. 남은 참조가 전부 이런 자기 참조뿐이면
+       밖에서 이 env 에 닿을 방법이 없으므로 내용을 비워 순환을 끊는다.
+       함수가 밖으로 나갔으면(반환 · 다른 변수 · 리스트에 저장) 그 복사본이 참조를 하나 더 들고 있어서 여기 안 걸린다 */
+    if (env->ref_count <= env->count && env->ref_count == nova_env_self_refs(env)) {
+        env->ref_count++; /* 비우는 동안 해제되지 않게 */
+        nova_env_clear_entries(env);
+        env->ref_count--;
+        if (env->ref_count == 0) {
+            nova_env_dispose(env);
+        }
     }
 }
 
