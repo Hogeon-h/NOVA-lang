@@ -61,6 +61,8 @@ struct NovaExpr {
         struct {
             NovaExpr* callee;
             NovaExpr** args;
+            const char** arg_names;
+            int* arg_name_lengths;
             int arg_count;
             int arg_capacity;
         } call;
@@ -80,6 +82,7 @@ typedef enum {
     STMT_BREAK,
     STMT_CONTINUE,
     STMT_PASS,
+    STMT_GLOBAL,
     STMT_IF,
     STMT_WHILE,
     STMT_FOR,
@@ -105,6 +108,12 @@ struct NovaStmt {
             NovaTokenType op; /* TOK_ASSIGN, TOK_PLUS_EQ, TOK_MINUS_EQ */
             NovaExpr* value;
         } index_assign;
+        struct {
+            const char** names;
+            int* name_lengths;
+            int count;
+            int capacity;
+        } global_stmt;
         NovaExpr* return_value;
         struct {
             NovaExpr* condition;

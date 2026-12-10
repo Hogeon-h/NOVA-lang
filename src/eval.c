@@ -20,10 +20,153 @@ typedef struct {
     NovaValue value;
 } NovaExecResult;
 
+typedef struct {
+    const NovaEnv* env;
+    char** names;
+    int* name_lens;
+    int count;
+    int capacity;
+} NovaGlobalScopeEntry;
+
+static NovaGlobalScopeEntry* g_global_scopes = NULL;
+static int g_global_scope_count = 0;
+static int g_global_scope_cap = 0;
+
 static void env_set_local(NovaEnv* env, const char* name, int len, NovaValue value);
+static int env_get_raw(const NovaEnv* env, const char* name, int len, NovaValue* out);
+static int env_get_in_eval(const NovaEvaluator* eval, const NovaEnv* env,
+                           const char* name, int len, NovaValue* out);
 static void runtime_error(NovaEvaluator* eval, int line, const char* msg);
 static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr);
 static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt);
+static NovaValue nova_call_value_kw(NovaEvaluator* eval, NovaValue callee,
+                                    int argc, const NovaValue* argv,
+                                    const char* const* arg_names,
+                                    const int* arg_name_lens,
+                                    int line);
+
+static NovaGlobalScopeEntry* find_global_scope(const NovaEnv* env, int create) {
+    if (!env) return NULL;
+    for (int i = 0; i < g_global_scope_count; i++) {
+        if (g_global_scopes[i].env == env) {
+            return &g_global_scopes[i];
+        }
+    }
+    if (!create) return NULL;
+
+    if (g_global_scope_count >= g_global_scope_cap) {
+        int next_cap = g_global_scope_cap > 0 ? g_global_scope_cap * 2 : 8;
+        NovaGlobalScopeEntry* next_arr = (NovaGlobalScopeEntry*)realloc(
+            g_global_scopes, sizeof(NovaGlobalScopeEntry) * (size_t)next_cap);
+        if (!next_arr) return NULL;
+        g_global_scopes = next_arr;
+        g_global_scope_cap = next_cap;
+    }
+
+    NovaGlobalScopeEntry* entry = &g_global_scopes[g_global_scope_count++];
+    memset(entry, 0, sizeof(*entry));
+    entry->env = env;
+    return entry;
+}
+
+static void unregister_global_scope(const NovaEnv* env) {
+    if (!env) return;
+    for (int i = 0; i < g_global_scope_count; i++) {
+        if (g_global_scopes[i].env == env) {
+            for (int j = 0; j < g_global_scopes[i].count; j++) {
+                free(g_global_scopes[i].names[j]);
+            }
+            free(g_global_scopes[i].names);
+            free(g_global_scopes[i].name_lens);
+            if (i < g_global_scope_count - 1) {
+                g_global_scopes[i] = g_global_scopes[g_global_scope_count - 1];
+            }
+            g_global_scope_count--;
+            return;
+        }
+    }
+}
+
+static int env_is_declared_global(const NovaEnv* env, const char* name, int len) {
+    if (!env || !name || len <= 0) return 0;
+    const NovaGlobalScopeEntry* entry = find_global_scope(env, 0);
+    if (!entry) return 0;
+    for (int i = 0; i < entry->count; i++) {
+        if (entry->name_lens[i] == len &&
+            entry->names[i] &&
+            memcmp(entry->names[i], name, (size_t)len) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int env_find_local(const NovaEnv* env, const char* name, int len);
+
+static void env_declare_global(NovaEvaluator* eval, NovaEnv* env, const char* name, int len, int line) {
+    if (!eval || !env || !name || len <= 0) return;
+    if (env == eval->globals) {
+        return;
+    }
+    if (!env_is_declared_global(env, name, len)) {
+        NovaGlobalScopeEntry* entry = find_global_scope(env, 1);
+        if (!entry) {
+            runtime_error(eval, line, "Out of memory registering global declaration");
+            return;
+        }
+
+        if (entry->count >= entry->capacity) {
+            int next_cap = entry->capacity > 0 ? entry->capacity * 2 : 4;
+            char** next_names = (char**)realloc(entry->names, sizeof(char*) * (size_t)next_cap);
+            int* next_lens = (int*)realloc(entry->name_lens, sizeof(int) * (size_t)next_cap);
+            if (!next_names || !next_lens) {
+                if (next_names) entry->names = next_names;
+                if (next_lens) entry->name_lens = next_lens;
+                runtime_error(eval, line, "Out of memory growing global declarations");
+                return;
+            }
+            entry->names = next_names;
+            entry->name_lens = next_lens;
+            entry->capacity = next_cap;
+        }
+
+        char* copy = nova_dup_n(name, len);
+        if (!copy) {
+            runtime_error(eval, line, "Out of memory copying global name");
+            return;
+        }
+        entry->names[entry->count] = copy;
+        entry->name_lens[entry->count] = len;
+        entry->count++;
+    }
+
+    if (eval->globals && env_find_local(eval->globals, name, len) < 0) {
+        env_set_local(eval->globals, name, len, nova_val_none());
+    }
+}
+
+static void clear_global_scopes(void) {
+    for (int i = 0; i < g_global_scope_count; i++) {
+        for (int j = 0; j < g_global_scopes[i].count; j++) {
+            free(g_global_scopes[i].names[j]);
+        }
+        free(g_global_scopes[i].names);
+        free(g_global_scopes[i].name_lens);
+    }
+    free(g_global_scopes);
+    g_global_scopes = NULL;
+    g_global_scope_count = 0;
+    g_global_scope_cap = 0;
+}
+
+static NovaEnv* resolve_target_env_for_name(const NovaEvaluator* eval, NovaEnv* env,
+                                            const char* name, int len) {
+    if (eval && eval->globals && env && env != eval->globals &&
+        env_is_declared_global(env, name, len)) {
+        return eval->globals;
+    }
+    return env;
+}
 
 static NovaValue string_unescape_val(const char* src, int len) {
     if (!src || len <= 0) {
@@ -93,7 +236,7 @@ static NovaValue string_concat_val(const char* a, int a_len, const char* b, int 
     return out;
 }
 
-/* 변수가 직접 바인딩된 NovaList*를 CoW로 분리한 뒤 환경에도 반영 */
+/* 변수가 직접 바인딩된 NovaList*를 CoW로 분리한 뒤 대상 환경에도 반영 */
 static int cow_prepare_var_list(NovaEvaluator* eval, NovaEnv* env,
                                 const char* name, int len,
                                 NovaValue* target_val, int line) {
@@ -108,8 +251,9 @@ static int cow_prepare_var_list(NovaEvaluator* eval, NovaEnv* env,
         runtime_error(eval, line, "Out of memory detaching shared list");
         return 0;
     }
-    if (env && name && len >= 0) {
-        env_set_local(env, name, len, *target_val);
+    NovaEnv* write_env = resolve_target_env_for_name(eval, env, name, len);
+    if (write_env && name && len >= 0) {
+        env_set_local(write_env, name, len, *target_val);
     }
     return 1;
 }
@@ -399,7 +543,7 @@ static void env_set_local(NovaEnv* env, const char* name, int len, NovaValue val
     env->count++;
 }
 
-static int env_get(const NovaEnv* env, const char* name, int len, NovaValue* out) {
+static int env_get_raw(const NovaEnv* env, const char* name, int len, NovaValue* out) {
     if (!env || !name || len < 0 || !out) return 0;
     const NovaEnv* cur = env;
     while (cur != NULL) {
@@ -411,6 +555,16 @@ static int env_get(const NovaEnv* env, const char* name, int len, NovaValue* out
         cur = cur->parent;
     }
     return 0;
+}
+
+static int env_get_in_eval(const NovaEvaluator* eval, const NovaEnv* env,
+                           const char* name, int len, NovaValue* out) {
+    if (!env || !name || len < 0 || !out) return 0;
+    if (eval && eval->globals && env != eval->globals &&
+        env_is_declared_global(env, name, len)) {
+        return env_get_raw(eval->globals, name, len, out);
+    }
+    return env_get_raw(env, name, len, out);
 }
 
 static void runtime_error(NovaEvaluator* eval, int line, const char* msg) {
@@ -1204,12 +1358,37 @@ static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* 
     return res;
 }
 
-NovaValue nova_call_value(NovaEvaluator* eval, NovaValue callee, int argc, const NovaValue* argv, int line) {
+static int find_param_index(const char* const* params, const int* param_lens,
+                            int param_count, const char* name, int name_len) {
+    if (!params || !param_lens || !name || name_len <= 0) return -1;
+    for (int i = 0; i < param_count; i++) {
+        if (param_lens[i] == name_len &&
+            params[i] &&
+            memcmp(params[i], name, (size_t)name_len) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static NovaValue nova_call_value_kw(NovaEvaluator* eval, NovaValue callee,
+                                    int argc, const NovaValue* argv,
+                                    const char* const* arg_names,
+                                    const int* arg_name_lens,
+                                    int line) {
     if (!eval || eval->had_error) {
         return nova_val_none();
     }
 
     if (callee.kind == VAL_NATIVE_FUNC) {
+        if (arg_names) {
+            for (int i = 0; i < argc; i++) {
+                if (arg_names[i] != NULL) {
+                    runtime_error(eval, line, "Native functions do not support keyword arguments");
+                    return nova_val_none();
+                }
+            }
+        }
         if (!callee.as.native_fn) {
             runtime_error(eval, line, "Null native function pointer");
             return nova_val_none();
@@ -1233,44 +1412,124 @@ NovaValue nova_call_value(NovaEvaluator* eval, NovaValue callee, int argc, const
         return nova_val_none();
     }
 
-    int required_params = 0;
-    for (int i = 0; i < param_count; i++) {
-        if (!defaults || !defaults[i]) {
-            required_params = i + 1;
+    NovaValue* bound_vals = NULL;
+    int* bound_set = NULL;
+    if (param_count > 0) {
+        bound_vals = (NovaValue*)calloc((size_t)param_count, sizeof(NovaValue));
+        bound_set = (int*)calloc((size_t)param_count, sizeof(int));
+        if (!bound_vals || !bound_set) {
+            free(bound_vals);
+            free(bound_set);
+            runtime_error(eval, line, "Out of memory binding function arguments");
+            return nova_val_none();
+        }
+        for (int i = 0; i < param_count; i++) {
+            bound_vals[i] = nova_val_none();
         }
     }
 
-    if (argc < required_params || argc > param_count) {
-        runtime_error(eval, line, "Argument count mismatch in function call");
-        return nova_val_none();
+    /* 1. Positional arguments first */
+    int pos_idx = 0;
+    for (int i = 0; i < argc; i++) {
+        const char* kname = arg_names ? arg_names[i] : NULL;
+        if (kname != NULL) {
+            break;
+        }
+        if (pos_idx >= param_count) {
+            for (int j = 0; j < param_count; j++) nova_free_value(&bound_vals[j]);
+            free(bound_vals);
+            free(bound_set);
+            runtime_error(eval, line, "Too many positional arguments in function call");
+            return nova_val_none();
+        }
+        bound_vals[pos_idx] = argv ? nova_clone_value(argv[i]) : nova_val_none();
+        bound_set[pos_idx] = 1;
+        pos_idx++;
+    }
+
+    /* 2. Keyword arguments */
+    for (int i = pos_idx; i < argc; i++) {
+        const char* kname = arg_names ? arg_names[i] : NULL;
+        int klen = arg_name_lens ? arg_name_lens[i] : 0;
+        if (!kname || klen <= 0) {
+            for (int j = 0; j < param_count; j++) nova_free_value(&bound_vals[j]);
+            free(bound_vals);
+            free(bound_set);
+            runtime_error(eval, line, "Positional argument cannot follow keyword argument");
+            return nova_val_none();
+        }
+
+        int slot = find_param_index(params, param_lens, param_count, kname, klen);
+        if (slot < 0) {
+            for (int j = 0; j < param_count; j++) nova_free_value(&bound_vals[j]);
+            free(bound_vals);
+            free(bound_set);
+            fprintf(stderr, "[line %d] Runtime error: Unexpected keyword argument '%.*s'\n",
+                    line, klen, kname);
+            eval->had_error = 1;
+            return nova_val_none();
+        }
+
+        if (bound_set[slot]) {
+            for (int j = 0; j < param_count; j++) nova_free_value(&bound_vals[j]);
+            free(bound_vals);
+            free(bound_set);
+            fprintf(stderr, "[line %d] Runtime error: Multiple values for argument '%.*s'\n",
+                    line, klen, kname);
+            eval->had_error = 1;
+            return nova_val_none();
+        }
+
+        bound_vals[slot] = argv ? nova_clone_value(argv[i]) : nova_val_none();
+        bound_set[slot] = 1;
     }
 
     NovaEnv* parent_env = callee.as.func_val.closure ? callee.as.func_val.closure : eval->globals;
     NovaEnv* call_env = nova_env_new(parent_env);
     if (!call_env) {
+        for (int j = 0; j < param_count; j++) nova_free_value(&bound_vals[j]);
+        free(bound_vals);
+        free(bound_set);
         runtime_error(eval, line, "Out of memory creating function call scope");
         return nova_val_none();
     }
 
-    for (int i = 0; i < argc; i++) {
-        NovaValue arg_copy = (argv && i < argc) ? nova_clone_value(argv[i]) : nova_val_none();
-        env_set_local(call_env, params[i], param_lens[i], arg_copy);
-        nova_free_value(&arg_copy);
-    }
-
-    for (int i = argc; i < param_count; i++) {
-        NovaValue def_val = nova_val_none();
-        if (defaults && defaults[i]) {
-            def_val = eval_expr(eval, call_env, defaults[i]);
-            if (eval->had_error) {
-                nova_free_value(&def_val);
+    /* 3. Fill missing parameters from defaults or error if required */
+    for (int i = 0; i < param_count; i++) {
+        if (!bound_set[i]) {
+            if (defaults && defaults[i]) {
+                NovaValue def_val = eval_expr(eval, call_env, defaults[i]);
+                if (eval->had_error) {
+                    nova_free_value(&def_val);
+                    for (int j = 0; j < param_count; j++) nova_free_value(&bound_vals[j]);
+                    free(bound_vals);
+                    free(bound_set);
+                    unregister_global_scope(call_env);
+                    nova_env_release(call_env);
+                    return nova_val_none();
+                }
+                bound_vals[i] = def_val;
+                bound_set[i] = 1;
+            } else {
+                for (int j = 0; j < param_count; j++) nova_free_value(&bound_vals[j]);
+                free(bound_vals);
+                free(bound_set);
+                unregister_global_scope(call_env);
                 nova_env_release(call_env);
+                fprintf(stderr, "[line %d] Runtime error: Missing required argument '%.*s'\n",
+                        line, param_lens[i], params[i]);
+                eval->had_error = 1;
                 return nova_val_none();
             }
         }
-        env_set_local(call_env, params[i], param_lens[i], def_val);
-        nova_free_value(&def_val);
+        env_set_local(call_env, params[i], param_lens[i], bound_vals[i]);
     }
+
+    for (int j = 0; j < param_count; j++) {
+        nova_free_value(&bound_vals[j]);
+    }
+    free(bound_vals);
+    free(bound_set);
 
     NovaExecResult body_res = exec_stmt(eval, call_env, fn_decl->as.func_def.body);
     NovaValue ret_val = nova_val_none();
@@ -1283,8 +1542,13 @@ NovaValue nova_call_value(NovaEvaluator* eval, NovaValue callee, int argc, const
         }
     }
 
+    unregister_global_scope(call_env);
     nova_env_release(call_env);
     return ret_val;
+}
+
+NovaValue nova_call_value(NovaEvaluator* eval, NovaValue callee, int argc, const NovaValue* argv, int line) {
+    return nova_call_value_kw(eval, callee, argc, argv, NULL, NULL, line);
 }
 
 static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr) {
@@ -2564,7 +2828,10 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
         }
     }
 
-    NovaValue result = nova_call_value(eval, callee, argc, args, expr->line);
+    NovaValue result = nova_call_value_kw(eval, callee, argc, args,
+                                          expr->as.call.arg_names,
+                                          expr->as.call.arg_name_lengths,
+                                          expr->line);
 
     for (int i = 0; i < argc; i++) {
         nova_free_value(&args[i]);
@@ -2590,7 +2857,7 @@ static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             return nova_val_none();
         case EXPR_VAR: {
             NovaValue out;
-            if (!env_get(env, expr->as.ident.start, expr->as.ident.length, &out)) {
+            if (!env_get_in_eval(eval, env, expr->as.ident.start, expr->as.ident.length, &out)) {
                 fprintf(stderr, "[line %d] Runtime error: Undefined variable '%.*s'\n",
                         expr->line, expr->as.ident.length, expr->as.ident.start);
                 eval->had_error = 1;
@@ -2748,6 +3015,17 @@ static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStm
         case STMT_CONTINUE:
             return exec_flow(FLOW_CONTINUE, nova_val_none());
 
+        case STMT_GLOBAL: {
+            for (int i = 0; i < stmt->as.global_stmt.count; i++) {
+                if (eval->had_error) break;
+                env_declare_global(eval, env,
+                                   stmt->as.global_stmt.names[i],
+                                   stmt->as.global_stmt.name_lengths[i],
+                                   stmt->line);
+            }
+            return exec_normal(nova_val_none());
+        }
+
         case STMT_EXPR: {
             NovaValue v = eval_expr(eval, env, stmt->as.expr);
             nova_free_value(&v);
@@ -2761,11 +3039,14 @@ static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStm
                 return exec_normal(nova_val_none());
             }
 
+            NovaEnv* target_env = resolve_target_env_for_name(
+                eval, env, stmt->as.assign.name_start, stmt->as.assign.name_length);
+
             if (stmt->as.assign.op == TOK_ASSIGN) {
-                env_set_local(env, stmt->as.assign.name_start, stmt->as.assign.name_length, rhs);
+                env_set_local(target_env, stmt->as.assign.name_start, stmt->as.assign.name_length, rhs);
             } else {
                 NovaValue cur;
-                if (!env_get(env, stmt->as.assign.name_start, stmt->as.assign.name_length, &cur)) {
+                if (!env_get_in_eval(eval, env, stmt->as.assign.name_start, stmt->as.assign.name_length, &cur)) {
                     runtime_error(eval, stmt->line, "Cannot compound-assign to undefined variable");
                     nova_free_value(&rhs);
                     return exec_normal(nova_val_none());
@@ -2801,7 +3082,7 @@ static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStm
                 }
 
                 if (!eval->had_error) {
-                    env_set_local(env, stmt->as.assign.name_start, stmt->as.assign.name_length, combined);
+                    env_set_local(target_env, stmt->as.assign.name_start, stmt->as.assign.name_length, combined);
                 }
                 nova_free_value(&cur);
                 nova_free_value(&combined);
@@ -2944,6 +3225,8 @@ static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStm
             }
 
             NovaExecResult final_res = exec_normal(nova_val_none());
+            NovaEnv* loop_var_env = resolve_target_env_for_name(
+                eval, env, stmt->as.for_stmt.var_start, stmt->as.for_stmt.var_length);
 
             if (iter_val.kind == VAL_LIST) {
                 NovaList* list = iter_val.as.list_val;
@@ -2953,7 +3236,7 @@ static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStm
                     for (int i = 0; i < list->count; i++) {
                         if (eval->had_error) break;
                         NovaValue elem = nova_clone_value(list->items[i]);
-                        env_set_local(env, stmt->as.for_stmt.var_start,
+                        env_set_local(loop_var_env, stmt->as.for_stmt.var_start,
                                       stmt->as.for_stmt.var_length, elem);
                         nova_free_value(&elem);
 
@@ -2979,7 +3262,7 @@ static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStm
                 for (int i = 0; i < len; i++) {
                     if (eval->had_error) break;
                     NovaValue ch = nova_val_string_n(chars ? (chars + i) : "", 1);
-                    env_set_local(env, stmt->as.for_stmt.var_start,
+                    env_set_local(loop_var_env, stmt->as.for_stmt.var_start,
                                   stmt->as.for_stmt.var_length, ch);
                     nova_free_value(&ch);
 
@@ -3043,6 +3326,7 @@ void nova_evaluator_free(NovaEvaluator* eval) {
         nova_env_release(eval->globals);
         eval->globals = NULL;
     }
+    clear_global_scopes();
     eval->user_data = NULL;
 }
 

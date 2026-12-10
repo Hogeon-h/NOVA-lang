@@ -15,6 +15,15 @@ static char* dup_token_str(const char* src, int len) {
     return out;
 }
 
+static int token_is_ident_named(const NovaToken* tok, const char* name) {
+    if (!tok || !name) return 0;
+    size_t nlen = strlen(name);
+    return tok->type == TOK_IDENT &&
+           tok->length == (int)nlen &&
+           tok->start != NULL &&
+           strncmp(tok->start, name, nlen) == 0;
+}
+
 static void error_at(NovaParser* parser, NovaToken* token, const char* message) {
     parser->had_error = 1;
     fprintf(stderr, "[line %d] Parse error", token->line);
@@ -57,7 +66,7 @@ static void consume(NovaParser* parser, NovaTokenType type, const char* message)
     error_at(parser, &parser->current, message);
 }
 
-static int is_stmt_boundary_keyword(NovaTokenType type) {
+static int is_stmt_boundary_keyword(NovaParser* parser, NovaTokenType type) {
     switch (type) {
         case TOK_MAKE:
         case TOK_IF:
@@ -68,6 +77,8 @@ static int is_stmt_boundary_keyword(NovaTokenType type) {
         case TOK_CONTINUE:
         case TOK_PASS:
             return 1;
+        case TOK_IDENT:
+            return token_is_ident_named(&parser->current, "global");
         default:
             return 0;
     }
@@ -82,7 +93,7 @@ static void synchronize_stmt(NovaParser* parser) {
             advance_tok(parser);
             return;
         }
-        if (is_stmt_boundary_keyword(parser->current.type)) {
+        if (is_stmt_boundary_keyword(parser, parser->current.type)) {
             return;
         }
         advance_tok(parser);
@@ -163,6 +174,44 @@ static NovaStmt* new_stmt(NovaStmtKind kind, int line) {
     return stmt;
 }
 
+static int global_stmt_add_name(NovaParser* parser, NovaStmt* stmt, const char* start, int len) {
+    if (!stmt || stmt->kind != STMT_GLOBAL) {
+        return 0;
+    }
+    if (stmt->as.global_stmt.count >= stmt->as.global_stmt.capacity) {
+        int next_cap = next_grown_capacity(stmt->as.global_stmt.capacity, 4);
+        if (next_cap < 0) {
+            if (parser) parser->had_error = 1;
+            return 0;
+        }
+        const char** next_names = (const char**)realloc(
+            stmt->as.global_stmt.names, sizeof(const char*) * (size_t)next_cap);
+        int* next_lens = (int*)realloc(
+            stmt->as.global_stmt.name_lengths, sizeof(int) * (size_t)next_cap);
+        if (!next_names || !next_lens) {
+            if (next_names) stmt->as.global_stmt.names = next_names;
+            if (next_lens) stmt->as.global_stmt.name_lengths = next_lens;
+            if (parser) parser->had_error = 1;
+            return 0;
+        }
+        stmt->as.global_stmt.names = next_names;
+        stmt->as.global_stmt.name_lengths = next_lens;
+        stmt->as.global_stmt.capacity = next_cap;
+    }
+
+    char* copy = dup_token_str(start, len);
+    if (!copy) {
+        if (parser) parser->had_error = 1;
+        return 0;
+    }
+
+    int idx = stmt->as.global_stmt.count;
+    stmt->as.global_stmt.names[idx] = copy;
+    stmt->as.global_stmt.name_lengths[idx] = len;
+    stmt->as.global_stmt.count++;
+    return 1;
+}
+
 static void block_add_stmt(NovaParser* parser, NovaStmt* block, NovaStmt* item) {
     if (!block || block->kind != STMT_BLOCK) {
         nova_free_stmt(item);
@@ -192,7 +241,8 @@ static void block_add_stmt(NovaParser* parser, NovaStmt* block, NovaStmt* item) 
     block->as.block.items[block->as.block.count++] = item;
 }
 
-static void call_add_arg(NovaParser* parser, NovaExpr* call_expr, NovaExpr* arg) {
+static void call_add_arg(NovaParser* parser, NovaExpr* call_expr, NovaExpr* arg,
+                         const char* arg_name, int arg_name_len) {
     if (!call_expr || call_expr->kind != EXPR_CALL) {
         free_expr(arg);
         return;
@@ -210,15 +260,28 @@ static void call_add_arg(NovaParser* parser, NovaExpr* call_expr, NovaExpr* arg)
         }
         NovaExpr** next_args = (NovaExpr**)realloc(
             call_expr->as.call.args, sizeof(NovaExpr*) * (size_t)next_cap);
-        if (!next_args) {
+        const char** next_names = (const char**)realloc(
+            call_expr->as.call.arg_names, sizeof(const char*) * (size_t)next_cap);
+        int* next_lens = (int*)realloc(
+            call_expr->as.call.arg_name_lengths, sizeof(int) * (size_t)next_cap);
+        if (!next_args || !next_names || !next_lens) {
+            if (next_args) call_expr->as.call.args = next_args;
+            if (next_names) call_expr->as.call.arg_names = next_names;
+            if (next_lens) call_expr->as.call.arg_name_lengths = next_lens;
             if (parser) parser->had_error = 1;
             free_expr(arg);
             return;
         }
         call_expr->as.call.args = next_args;
+        call_expr->as.call.arg_names = next_names;
+        call_expr->as.call.arg_name_lengths = next_lens;
         call_expr->as.call.arg_capacity = next_cap;
     }
-    call_expr->as.call.args[call_expr->as.call.arg_count++] = arg;
+    int idx = call_expr->as.call.arg_count;
+    call_expr->as.call.args[idx] = arg;
+    call_expr->as.call.arg_names[idx] = arg_name;
+    call_expr->as.call.arg_name_lengths[idx] = arg_name ? arg_name_len : 0;
+    call_expr->as.call.arg_count++;
 }
 
 static void program_add_stmt(NovaParser* parser, NovaProgram* prog, NovaStmt* stmt) {
@@ -644,12 +707,50 @@ static NovaExpr* parse_call(NovaParser* parser) {
             }
             call->as.call.callee = expr;
             if (!check(parser, TOK_RPAREN)) {
+                int seen_kw = 0;
                 do {
                     NovaExpr* arg = parse_expr(parser);
-                    call_add_arg(parser, call, arg);
-                    if (parser->had_error) {
+                    if (!arg || parser->had_error) {
+                        free_expr(arg);
                         free_expr(call);
                         return NULL;
+                    }
+
+                    if (arg->kind == EXPR_VAR && match_tok(parser, TOK_ASSIGN)) {
+                        NovaToken kw_tok = parser->previous;
+                        const char* kw_name = arg->as.ident.start;
+                        int kw_len = arg->as.ident.length;
+                        arg->as.ident.start = NULL;
+                        arg->as.ident.length = 0;
+                        free_expr(arg);
+
+                        NovaExpr* val_expr = parse_expr(parser);
+                        if (!val_expr || parser->had_error) {
+                            free((void*)kw_name);
+                            free_expr(val_expr);
+                            free_expr(call);
+                            return NULL;
+                        }
+                        seen_kw = 1;
+                        call_add_arg(parser, call, val_expr, kw_name, kw_len);
+                        if (parser->had_error) {
+                            free_expr(call);
+                            return NULL;
+                        }
+                        (void)kw_tok;
+                    } else {
+                        if (seen_kw) {
+                            error_at(parser, &parser->previous,
+                                     "Positional argument cannot follow keyword argument");
+                            free_expr(arg);
+                            free_expr(call);
+                            return NULL;
+                        }
+                        call_add_arg(parser, call, arg, NULL, 0);
+                        if (parser->had_error) {
+                            free_expr(call);
+                            return NULL;
+                        }
                     }
                 } while (match_tok(parser, TOK_COMMA));
             }
@@ -1087,6 +1188,33 @@ static NovaStmt* parse_make_func(NovaParser* parser) {
     return stmt;
 }
 
+static NovaStmt* parse_global_stmt(NovaParser* parser) {
+    int line = parser->previous.line;
+    NovaStmt* stmt = new_stmt(STMT_GLOBAL, line);
+    if (!stmt) {
+        parser->had_error = 1;
+        return NULL;
+    }
+
+    do {
+        consume(parser, TOK_IDENT, "Expected variable name after 'global'");
+        if (parser->had_error) {
+            nova_free_stmt(stmt);
+            return NULL;
+        }
+        NovaToken ident = parser->previous;
+        if (!global_stmt_add_name(parser, stmt, ident.start, ident.length)) {
+            nova_free_stmt(stmt);
+            return NULL;
+        }
+    } while (match_tok(parser, TOK_COMMA));
+
+    if (check(parser, TOK_NEWLINE)) {
+        advance_tok(parser);
+    }
+    return stmt;
+}
+
 static NovaStmt* parse_return_stmt(NovaParser* parser) {
     int line = parser->previous.line;
     NovaStmt* stmt = new_stmt(STMT_RETURN, line);
@@ -1230,6 +1358,10 @@ static NovaStmt* parse_statement(NovaParser* parser) {
     if (match_tok(parser, TOK_MAKE)) {
         return parse_make_func(parser);
     }
+    if (token_is_ident_named(&parser->current, "global")) {
+        advance_tok(parser);
+        return parse_global_stmt(parser);
+    }
     if (match_tok(parser, TOK_IF)) {
         return parse_if_stmt(parser);
     }
@@ -1357,6 +1489,10 @@ static void print_expr(const NovaExpr* expr) {
             printf("(");
             for (int i = 0; i < expr->as.call.arg_count; i++) {
                 if (i > 0) printf(", ");
+                if (expr->as.call.arg_names && expr->as.call.arg_names[i]) {
+                    printf("%.*s=", expr->as.call.arg_name_lengths[i],
+                           expr->as.call.arg_names[i]);
+                }
                 print_expr(expr->as.call.args[i]);
             }
             printf(")");
@@ -1398,6 +1534,14 @@ static void print_stmt(const NovaStmt* stmt, int indent) {
             printf("\n");
             break;
         }
+        case STMT_GLOBAL:
+            printf("global ");
+            for (int i = 0; i < stmt->as.global_stmt.count; i++) {
+                if (i > 0) printf(", ");
+                printf("%.*s", stmt->as.global_stmt.name_lengths[i], stmt->as.global_stmt.names[i]);
+            }
+            printf("\n");
+            break;
         case STMT_RETURN:
             printf("return ");
             if (stmt->as.return_value) print_expr(stmt->as.return_value);
@@ -1516,9 +1660,16 @@ static void free_expr(NovaExpr* expr) {
             free_expr(expr->as.call.callee);
             for (int i = 0; i < expr->as.call.arg_count; i++) {
                 free_expr(expr->as.call.args[i]);
+                if (expr->as.call.arg_names) {
+                    free((void*)expr->as.call.arg_names[i]);
+                }
             }
             free(expr->as.call.args);
+            free((void*)expr->as.call.arg_names);
+            free(expr->as.call.arg_name_lengths);
             expr->as.call.args = NULL;
+            expr->as.call.arg_names = NULL;
+            expr->as.call.arg_name_lengths = NULL;
             expr->as.call.arg_count = 0;
             expr->as.call.arg_capacity = 0;
             break;
@@ -1553,6 +1704,17 @@ void nova_free_stmt(NovaStmt* stmt) {
             free_expr(stmt->as.index_assign.target);
             free_expr(stmt->as.index_assign.index);
             free_expr(stmt->as.index_assign.value);
+            break;
+        case STMT_GLOBAL:
+            for (int i = 0; i < stmt->as.global_stmt.count; i++) {
+                free((void*)stmt->as.global_stmt.names[i]);
+            }
+            free((void*)stmt->as.global_stmt.names);
+            free(stmt->as.global_stmt.name_lengths);
+            stmt->as.global_stmt.names = NULL;
+            stmt->as.global_stmt.name_lengths = NULL;
+            stmt->as.global_stmt.count = 0;
+            stmt->as.global_stmt.capacity = 0;
             break;
         case STMT_RETURN:
             free_expr(stmt->as.return_value);
