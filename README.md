@@ -1,42 +1,212 @@
+
 # NOVA
 
-**NOVA** is a clean, readable, Python-inspired scripting language designed for general software development and game engine integration, with a **C** implementation for portability and host-engine interoperability.
+**NOVA** is a lightweight, readable, Python-inspired scripting language designed for general-purpose programming and game engine integration.
 
-> **Status:** Pre-release (**v0.2.10**). Core syntax, functions (including default parameters and keyword arguments), `global` declarations, list and string data structures with Copy-on-Write (CoW) safety, `for ... in` loops, `range()`, ternary expressions, membership (`in`), host-engine interop (`nova_host`), and list, string, type/conversion, and math built-ins are implemented in C (`-std=c11`) with ASan/UBSan/LSan memory-safety checks; further language features and standard library additions are in progress.
+Built with **C**, NOVA aims to combine simple syntax with a portable runtime and flexible host-engine interoperability.
+
+> **Current Version:** v0.2.10 (Pre-release)
+
+> **Development Status:** NOVA currently supports dynamic typing, functions, closures, keyword arguments, global declarations, lists, strings, control flow, built-in utilities, and C host integration. Its runtime includes reference-counted memory management and Copy-on-Write (CoW) list handling. Development is ongoing, with a focus on runtime stability, memory safety, and language improvements.
 
 ---
 
 ## Core Goals
 
-- Easy for beginners to learn and read
-- Familiar to experienced developers without unnecessary syntax clutter
-- Suitable for general software development and game engine scripting
-- Independent of any single game engine or platform
-- Portable and engine-friendly via a **C** implementation
+- **Readability:** Easy to learn, write, and understand.
+- **Simplicity:** Familiar programming concepts without unnecessary syntax complexity.
+- **Flexibility:** Suitable for general-purpose scripting and application development.
+- **Embeddability:** Designed to integrate with external applications and game engines.
+- **Portability:** Implemented in standard C for cross-platform compatibility.
 
 ---
 
-## Language Snapshot (v0.2.10)
+## Language Features (v0.2.10)
 
-### Confirmed & Implemented
-- **Blocks & Syntax:** Indentation-based blocks (`:`), no semicolons (`;`), no curly braces (`{}`) for blocks, and comment/whitespace handling with `INDENT`/`DEDENT` tracking
-- **Variables & Scope:** Dynamic typing, assignment-based creation, mutable by default, lexical/enclosing scope lookup, `global x` / `global x, y` declarations inside functions for reading, assigning, compound-assigning (`+=`, `-=`), and CoW-mutating module-level globals, plus clear runtime errors on undefined variables
-- **Operators & Expressions:**
-  - Standard arithmetic (`+`, `-`, `*`, `/`, `//`, `%`), **exponentiation with `^`** (instead of `**`), comparisons, membership (`in` for element-wise equality in `list` including nested lists, and substring matching in `string`), logical `and` / `or` / `not`, and compound assignment (`+=`, `-=`)
-  - Short-circuiting ternary conditional expressions (`then_expr if cond else else_expr`, including nested expressions)
-- **Lists, Strings & Built-ins:**
-  - List literals, nested lists, indexing (`arr[i]`), element assignment (`arr[i] = val`), numeric compound assignment (`arr[i] += val`, `arr[i] -= val`), and reference-counted Copy-on-Write (CoW) list mutation
-  - Collection & slicing built-ins: `len()`, `push()`, `pop()`, `clear()`, `contains()`, `insert()`, `index()`, `remove()`, `slice()`, `range()`, `reverse()`, `count()`, `find()`, `unique()`, `sort()`, `sorted()`, `sum()`, `min()`, `max()`
-  - String built-ins: `upper()`, `lower()`, `trim()`, `split()`, `replace()`, `join()`, `starts_with()`, `ends_with()`, `repeat()`, plus `reverse()`, `count()`, `find()`, `slice()`, and `len()`
-  - Type, conversion & math built-ins: `type()`, `str()`, `num()`, `abs()`, `floor()`, `ceil()`, `round()`, and `xor(a, b)` with runtime error and ASan/UBSan/LSan memory checks
-- **Control Flow:** `if` / `elif` / `else`, `while`, `for ... in` (over lists and strings), `break`, `continue`, `return`, and `pass` for empty blocks; **no `else` on loops**
-- **Functions & Host Interop:** Declared with `make` (instead of `def`), **default parameter values** (`make fn(a, b=...)`), **keyword arguments** (`fn(b=2, a=1)` with parse/runtime validation for positional-after-keyword, duplicate keywords, unknown keywords, and missing required arguments), function calls, closures, recursion, and C host bindings (`nova_host` for userdata, native functions, globals, file/string evaluation, and invoking NOVA functions)
+### 1. Syntax and Variables
 
-### TBD / Under Discussion
-- **Functions & expressions:** `*args`, `**kwargs`, and `lambda`
-- **Additional helpers:** Expanded standard library utilities and collection helpers
-- **Keyword renames:** `except` -> `catch`, `raise` -> `throw` (and whether to keep or change others)
-- **Error handling & types:** Error type details and exception semantics
+- Indentation-based blocks using `:`
+- No semicolons or curly braces for block definitions
+- Dynamic typing
+- Assignment-based variable creation
+- Mutable variables by default
+- Lexical and enclosing scope lookup
+- Runtime errors for undefined variables
+- Comment and whitespace handling
+
+### 2. Operators and Expressions
+
+- Arithmetic: `+`, `-`, `*`, `/`, `//`, `%`
+- Exponentiation: `^`
+- Comparison operators
+- Logical operators: `and`, `or`, `not`
+- Membership operator: `in`
+  - Element matching in lists, including nested lists
+  - Substring matching in strings
+- Compound assignment: `+=`, `-=`
+- Ternary conditional expressions:
+
+```python
+status = "Fast" if lap_time < 90 else "Normal"
+```
+
+Ternary expressions support short-circuit evaluation and nesting.
+
+### 3. Data Structures
+
+**Lists**
+
+- List literals and nested lists
+- Indexing and element assignment
+- Numeric compound assignment on list elements
+- Reference-counted list management
+- Copy-on-Write (CoW) mutation handling
+
+Example:
+
+```python
+numbers = [10, 20, 30]
+numbers.push(40)
+
+numbers[0] = 100
+numbers[1] += 5
+
+print(numbers)
+```
+
+**Strings**
+
+- String literals
+- String indexing and slicing
+- String manipulation utilities
+
+### 4. Built-in Functions
+
+**Collection and List Utilities**
+
+`len()`, `push()`, `pop()`, `clear()`, `contains()`, `insert()`, `index()`, `remove()`, `slice()`, `range()`, `reverse()`, `count()`, `find()`, `unique()`, `sort()`, `sorted()`, `sum()`, `min()`, `max()`
+
+**String Utilities**
+
+`upper()`, `lower()`, `trim()`, `split()`, `replace()`, `join()`, `starts_with()`, `ends_with()`, `repeat()`, `reverse()`, `count()`, `find()`, `slice()`, `len()`
+
+**Type Conversion and Mathematics**
+
+`type()`, `str()`, `num()`, `abs()`, `floor()`, `ceil()`, `round()`, `xor(a, b)`
+
+### 5. Control Flow
+
+- `if`, `elif`, `else`
+- `while` loops
+- `for ... in` loops over lists and strings
+- `break`
+- `continue`
+- `return`
+- `pass`
+
+NOVA currently does not support loop-level `else` clauses.
+
+### 6. Functions and Scope
+
+Functions are declared using `make` instead of Python's `def`.
+
+Supported features include:
+
+- Function declarations and calls
+- Multiple parameters
+- Default parameter values
+- Keyword arguments
+- Closures
+- Recursive function calls
+- Global variable declarations using `global`
+
+Example:
+
+```python
+make calculate(speed, laps=3):
+    return speed * laps
+
+result = calculate(speed=120, laps=5)
+print(result)
+```
+
+**Global Variables**
+
+Functions can explicitly declare access to module-level variables using `global`.
+
+```python
+score = 0
+
+make add_score(points):
+    global score
+    score += points
+
+add_score(100)
+print(score)
+```
+
+Keyword argument handling includes validation for duplicate arguments, unknown keywords, missing required arguments, and positional arguments supplied after keyword arguments.
+
+### 7. Memory Management
+
+NOVA includes a runtime memory management system implemented in C.
+
+Current memory management features include:
+
+- Reference counting for managed values
+- Copy-on-Write (CoW) list mutation
+- Value cloning and release operations
+- Environment and closure lifetime management
+- AST allocation and cleanup
+- Runtime error cleanup paths
+
+The runtime is developed and tested with AddressSanitizer (ASan), UndefinedBehaviorSanitizer (UBSan), and LeakSanitizer (LSan) where supported.
+
+Memory safety and ownership correctness remain active development priorities.
+
+### 8. C Host Integration
+
+NOVA provides a C host API through `nova_host`.
+
+The API is designed to allow external applications and engines to communicate with the NOVA runtime.
+
+Current integration capabilities include:
+
+- Registering native C functions
+- Passing user-defined data through `userdata`
+- Setting and retrieving script globals
+- Evaluating NOVA source strings
+- Executing NOVA source files
+- Calling NOVA functions from C
+
+This architecture provides the foundation for embedding NOVA into game engines and other C-compatible applications.
+
+---
+
+## Development Roadmap
+
+The following features are under consideration or planned for future development.
+
+### Functions and Expressions
+
+- Variadic arguments (`*args`)
+- Keyword variadic arguments (`**kwargs`)
+- Lambda expressions
+
+### Standard Library
+
+- Additional collection utilities
+- Expanded string manipulation functions
+- More general-purpose built-in utilities
+
+### Error Handling
+
+- Exception handling system
+- Error type definitions
+- Exception semantics
+- Potential use of `catch` and `throw` as language keywords
+
+Language design decisions may change as development progresses.
 
 ---
 
@@ -47,6 +217,41 @@ NOVA-lang/
 ├── README.md
 ├── Makefile
 ├── docs/
-│   └── spec-v0.1.md      # Design specification
-├── src/                  # C implementation (main, lexer, parser, eval, mem, nova_host)
-└── examples/             # Sample NOVA scripts and error test cases
+│   └── spec-v0.1.md
+├── src/
+│   ├── main.c
+│   ├── lexer.c
+│   ├── parser.c
+│   ├── eval.c
+│   ├── mem.c
+│   └── nova_host.c
+└── examples/
+    └── Sample NOVA scripts and test cases
+```
+
+---
+
+## Implementation
+
+NOVA is implemented in **C11** (`-std=c11`).
+
+Its runtime is organized around several core components:
+
+- **Lexer:** Tokenizes NOVA source code.
+- **Parser:** Converts tokens into an Abstract Syntax Tree (AST).
+- **AST:** Represents program structure and expressions.
+- **Evaluator:** Executes parsed NOVA programs.
+- **Memory Manager:** Handles value ownership, reference counting, and memory cleanup.
+- **Host API:** Provides communication between NOVA and external C applications.
+
+---
+
+## Project Status
+
+NOVA is an actively developed, pre-release programming language.
+
+The current focus is improving runtime reliability, strengthening memory management, expanding test coverage, and refining the language specification.
+
+The long-term goal is to provide a readable and flexible scripting language that developers can embed into their own applications and game engines.
+
+**NOVA is open for experimentation, testing, and development contributions.**

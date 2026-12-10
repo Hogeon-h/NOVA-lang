@@ -85,18 +85,17 @@ static int is_stmt_boundary_keyword(NovaParser* parser, NovaTokenType type) {
 }
 
 static void synchronize_stmt(NovaParser* parser) {
+    int advanced = 0;
     while (!check(parser, TOK_EOF) && !check(parser, TOK_DEDENT)) {
-        if (parser->previous.type == TOK_NEWLINE) {
-            return;
-        }
         if (check(parser, TOK_NEWLINE)) {
             advance_tok(parser);
             return;
         }
-        if (is_stmt_boundary_keyword(parser, parser->current.type)) {
+        if (advanced && is_stmt_boundary_keyword(parser, parser->current.type)) {
             return;
         }
         advance_tok(parser);
+        advanced = 1;
     }
 }
 

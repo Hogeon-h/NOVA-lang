@@ -308,6 +308,14 @@ NovaToken nova_lexer_next(NovaLexer* lexer) {
 
     char c = advance(lexer);
 
+    if (c == '\r') {
+        if (peek(lexer) == '\n') {
+            c = advance(lexer);
+        } else {
+            return error_token("Unexpected character", token_line);
+        }
+    }
+
     if (c == '\n') {
         lexer->line++;
         lexer->at_line_start = 1;

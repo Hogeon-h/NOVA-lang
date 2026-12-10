@@ -69,6 +69,7 @@ static int set_global_value(NovaEvaluator* eval, const char* name, NovaValue val
         return 0;
     }
     if (val.kind == VAL_NONE && val.as.string_val.chars == NULL && name[0] == '\0') {
+        nova_free_value(&val);
         return 0;
     }
     NovaEnv* g = eval->globals;
@@ -209,7 +210,10 @@ int nova_host_get_number(const NovaEvaluator* eval, const char* name, double* ou
 
 int nova_host_set_string(NovaEvaluator* eval, const char* name, const char* value) {
     NovaValue v = make_string_val(value);
-    if (v.kind != VAL_STRING) return 0;
+    if (v.kind != VAL_STRING) {
+        nova_free_value(&v);
+        return 0;
+    }
     return set_global_value(eval, name, v);
 }
 
