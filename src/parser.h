@@ -26,6 +26,7 @@ typedef struct NovaStmt NovaStmt;
 struct NovaExpr {
     NovaExprKind kind;
     int line;
+    int ref_count; /* lambda 값이 AST 노드를 붙잡을 수 있어서 (make 함수의 NovaStmt 와 같은 방식) */
     union {
         double number_val;
         struct {
@@ -89,7 +90,7 @@ struct NovaExpr {
 };
 
 typedef enum {
-    STMT_EXPR,
+    STMT_EXPR = 100, /* EXPR_* 와 겹치지 않게: 함수 값의 decl 이 문장(make)인지 식(lambda)인지 kind 로 구분한다 */
     STMT_ASSIGN,
     STMT_INDEX_ASSIGN,
     STMT_PROP_ASSIGN,
@@ -208,6 +209,8 @@ typedef struct {
 void nova_parser_init(NovaParser* parser, NovaLexer* lexer);
 NovaProgram nova_parse_program(NovaParser* parser);
 void nova_free_stmt(NovaStmt* stmt);
+void nova_retain_expr(NovaExpr* expr);
+void nova_free_expr(NovaExpr* expr);
 void nova_free_program(NovaProgram* program);
 void nova_print_program(const NovaProgram* program, int indent);
 
