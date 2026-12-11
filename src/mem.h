@@ -9,6 +9,9 @@ NovaValue nova_val_number(double n);
 NovaValue nova_val_string_n(const char* src, int len);
 NovaValue nova_val_list_take(NovaList* list);
 NovaValue nova_val_func(const NovaStmt* decl, NovaEnv* closure);
+NovaValue nova_val_class(NovaClass* cls);
+NovaValue nova_val_instance(NovaInstance* inst);
+NovaValue nova_val_bound_method(NovaBoundMethod* bm);
 
 NovaValue nova_clone_value(NovaValue src);
 void nova_free_value(NovaValue* val);

@@ -2,6 +2,7 @@
 #define NOVA_EVAL_H
 
 #include "parser.h"
+#include <stddef.h>
 
 typedef enum {
     VAL_NONE = 0,
@@ -10,13 +11,19 @@ typedef enum {
     VAL_STRING,
     VAL_LIST,
     VAL_FUNC,
-    VAL_NATIVE_FUNC
+    VAL_NATIVE_FUNC,
+    VAL_CLASS,
+    VAL_INSTANCE,
+    VAL_BOUND_METHOD
 } NovaValueKind;
 
 typedef struct NovaEnv NovaEnv;
 typedef struct NovaEvaluator NovaEvaluator;
 typedef struct NovaValue NovaValue;
 typedef struct NovaList NovaList;
+typedef struct NovaClass NovaClass;
+typedef struct NovaInstance NovaInstance;
+typedef struct NovaBoundMethod NovaBoundMethod;
 
 typedef NovaValue (*NovaNativeFn)(NovaEvaluator* eval, int argc, const NovaValue* argv, void* user_data);
 
@@ -24,6 +31,28 @@ struct NovaList {
     NovaValue* items;
     int count;
     int capacity;
+    int ref_count;
+};
+
+struct NovaClass {
+    char* name;
+    NovaEnv* closure;
+    const NovaStmt* decl; /* STMT_CLASS_DEF */
+    int ref_count;
+};
+
+struct NovaInstance {
+    NovaClass* klass;
+    char** prop_names;
+    NovaValue* prop_values;
+    int prop_count;
+    int prop_capacity;
+    int ref_count;
+};
+
+struct NovaBoundMethod {
+    NovaValue receiver; /* VAL_INSTANCE */
+    NovaValue method;   /* VAL_FUNC */
     int ref_count;
 };
 
@@ -38,10 +67,13 @@ struct NovaValue {
         } string_val;
         NovaList* list_val;
         struct {
-            const NovaStmt* decl; /* STMT_FUNC_DEF */
+            const NovaStmt* decl; /* STMT_FUNC_DEF or EXPR_LAMBDA */
             NovaEnv* closure;
         } func_val;
         NovaNativeFn native_fn;
+        NovaClass* class_val;
+        NovaInstance* instance_val;
+        NovaBoundMethod* bound_method_val;
     } as;
 };
 
@@ -58,13 +90,44 @@ struct NovaEvaluator {
     NovaEnv* globals;
     void* user_data;
     int had_error;
+    int caught_error;
+    char* last_error_msg;
 };
 
+/* Evaluator lifecycle & execution */
 void nova_evaluator_init(NovaEvaluator* eval);
 void nova_evaluator_free(NovaEvaluator* eval);
 NovaValue nova_eval_program(NovaEvaluator* eval, const NovaProgram* program);
 NovaValue nova_call_value(NovaEvaluator* eval, NovaValue callee, int argc, const NovaValue* argv, int line);
-void nova_print_value(NovaValue val);
+NovaValue nova_call_value_kw(NovaEvaluator* eval, NovaValue callee,
+                             int argc, const NovaValue* argv,
+                             const char* const* arg_names,
+                             const int* arg_name_lens,
+                             int line);
+
+/* Value constructors & lifetime */
+NovaValue nova_val_none(void);
+NovaValue nova_val_bool(int b);
+NovaValue nova_val_number(double n);
+NovaValue nova_val_string_n(const char* s, int len);
+NovaValue nova_val_list_take(NovaList* list);
+NovaValue nova_val_func(const NovaStmt* decl, NovaEnv* closure);
+NovaValue nova_clone_value(NovaValue val);
 void nova_free_value(NovaValue* val);
+void nova_print_value(NovaValue val);
+
+/* List helpers (CoW supported) */
+NovaList* nova_list_new(int capacity);
+void nova_list_release(NovaList* list);
+int nova_list_append(NovaList* list, NovaValue val);
+int nova_list_insert_at(NovaList* list, int index, NovaValue val);
+void nova_list_clear_items(NovaList* list);
+int nova_list_detach_for_mutation(NovaList** list_ptr);
+
+/* Environment & string allocation helpers */
+NovaEnv* nova_env_new(NovaEnv* parent);
+void nova_env_release(NovaEnv* env);
+void nova_env_clear_entries(NovaEnv* env);
+char* nova_dup_n(const char* src, int len);
 
 #endif

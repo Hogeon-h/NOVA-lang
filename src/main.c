@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 
-#define NOVA_MAX_SOURCE_BYTES (64L * 1024L * 1024L)
+#define NOVA_MAX_SOURCE_BYTES ((size_t)(64U * 1024U * 1024U))
 
 typedef struct {
     int spawned_count;
@@ -35,7 +35,7 @@ static NovaValue native_spawn_enemy(NovaEvaluator* eval, int argc, const NovaVal
 }
 
 static char* read_file_all(const char* path) {
-    if (!path) {
+    if (!path || path[0] == '\0') {
         fprintf(stderr, "Error: Invalid file path\n");
         return NULL;
     }
@@ -58,37 +58,41 @@ static char* read_file_all(const char* path) {
         return NULL;
     }
 
-    long size = ftell(fp);
-    if (size < 0) {
+    long raw_size = ftell(fp);
+    if (raw_size < 0) {
         fprintf(stderr, "Error: Could not determine size of '%s'\n", path);
         fclose(fp);
         return NULL;
     }
-    if (size > NOVA_MAX_SOURCE_BYTES || (unsigned long)size >= (unsigned long)SIZE_MAX) {
+
+    size_t size = (size_t)raw_size;
+    if (size > NOVA_MAX_SOURCE_BYTES || size >= SIZE_MAX) {
         fprintf(stderr, "Error: File '%s' exceeds maximum allowed size\n", path);
         fclose(fp);
         return NULL;
     }
+
     rewind(fp);
 
-    size_t alloc_size = (size_t)size + 1;
-    char* buffer = (char*)malloc(alloc_size);
+    char* buffer = (char*)malloc(size + 1);
     if (!buffer) {
         fprintf(stderr, "Error: Out of memory while reading '%s'\n", path);
         fclose(fp);
         return NULL;
     }
 
-    size_t read_bytes = fread(buffer, 1, (size_t)size, fp);
-    fclose(fp);
-
-    if (read_bytes != (size_t)size) {
-        fprintf(stderr, "Error: Failed to read full contents of '%s'\n", path);
-        free(buffer);
-        return NULL;
+    if (size > 0) {
+        size_t read_bytes = fread(buffer, 1, size, fp);
+        if (read_bytes != size) {
+            fprintf(stderr, "Error: Failed to read full contents of '%s'\n", path);
+            free(buffer);
+            fclose(fp);
+            return NULL;
+        }
     }
 
-    buffer[(size_t)size] = '\0';
+    fclose(fp);
+    buffer[size] = '\0';
     return buffer;
 }
 
@@ -113,12 +117,12 @@ int main(int argc, char** argv) {
 
     int exit_code = 0;
 
-    if (!nova_host_eval_string(&eval, source)) {
+    if (!nova_host_eval_string(&eval, source) || eval.had_error) {
         exit_code = 1;
     } else {
         /* 스크립트에 make on_update(delta): 가 정의되어 있다면 3프레임 시뮬레이션 호출 */
         for (int frame = 1; frame <= 3; frame++) {
-            double dt = 0.016 * frame;
+            double dt = 0.016 * (double)frame;
             game_ctx.elapsed_time = dt;
             nova_host_set_number(&eval, "dt", dt);
 
@@ -131,7 +135,8 @@ int main(int argc, char** argv) {
 
             if (nova_host_call_func(&eval, "on_update", 1, &arg_dt, &hook_result)) {
                 nova_free_value(&hook_result);
-            } else if (eval.had_error) {
+            }
+            if (eval.had_error) {
                 exit_code = 1;
                 break;
             }

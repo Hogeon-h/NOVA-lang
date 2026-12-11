@@ -11,11 +11,13 @@ typedef enum {
     EXPR_VAR,
     EXPR_LIST,
     EXPR_INDEX,
+    EXPR_GET_PROP,
     EXPR_UNARY,
     EXPR_BINARY,
     EXPR_CHAINED_CMP,
     EXPR_CALL,
-    EXPR_TERNARY
+    EXPR_TERNARY,
+    EXPR_LAMBDA
 } NovaExprKind;
 
 typedef struct NovaExpr NovaExpr;
@@ -45,6 +47,11 @@ struct NovaExpr {
             NovaExpr* index;
         } index;
         struct {
+            NovaExpr* target;
+            const char* name_start;
+            int name_length;
+        } prop;
+        struct {
             NovaTokenType op;
             NovaExpr* right;
         } unary;
@@ -71,6 +78,13 @@ struct NovaExpr {
             NovaExpr* then_expr;
             NovaExpr* else_expr;
         } ternary;
+        struct {
+            const char** params;
+            int* param_lengths;
+            NovaExpr** default_values;
+            int param_count;
+            NovaExpr* body_expr;
+        } lambda_expr;
     } as;
 };
 
@@ -78,6 +92,7 @@ typedef enum {
     STMT_EXPR,
     STMT_ASSIGN,
     STMT_INDEX_ASSIGN,
+    STMT_PROP_ASSIGN,
     STMT_RETURN,
     STMT_BREAK,
     STMT_CONTINUE,
@@ -86,7 +101,10 @@ typedef enum {
     STMT_IF,
     STMT_WHILE,
     STMT_FOR,
+    STMT_FOR_RANGE,
     STMT_FUNC_DEF,
+    STMT_CLASS_DEF,
+    STMT_TRY_CATCH,
     STMT_BLOCK
 } NovaStmtKind;
 
@@ -99,15 +117,22 @@ struct NovaStmt {
         struct {
             const char* name_start;
             int name_length;
-            NovaTokenType op; /* TOK_ASSIGN, TOK_PLUS_EQ, TOK_MINUS_EQ */
+            NovaTokenType op; /* TOK_ASSIGN, TOK_PLUS_EQ, TOK_MINUS_EQ, TOK_STAR_EQ, TOK_SLASH_EQ, TOK_DSLASH_EQ, TOK_PERCENT_EQ */
             NovaExpr* value;
         } assign;
         struct {
             NovaExpr* target;
             NovaExpr* index;
-            NovaTokenType op; /* TOK_ASSIGN, TOK_PLUS_EQ, TOK_MINUS_EQ */
+            NovaTokenType op; /* TOK_ASSIGN, TOK_PLUS_EQ, TOK_MINUS_EQ, TOK_STAR_EQ, TOK_SLASH_EQ, TOK_DSLASH_EQ, TOK_PERCENT_EQ */
             NovaExpr* value;
         } index_assign;
+        struct {
+            NovaExpr* target;
+            const char* name_start;
+            int name_length;
+            NovaTokenType op; /* TOK_ASSIGN, TOK_PLUS_EQ, TOK_MINUS_EQ, TOK_STAR_EQ, TOK_SLASH_EQ, TOK_DSLASH_EQ, TOK_PERCENT_EQ */
+            NovaExpr* value;
+        } prop_assign;
         struct {
             const char** names;
             int* name_lengths;
@@ -131,6 +156,14 @@ struct NovaStmt {
             NovaStmt* body; /* STMT_BLOCK */
         } for_stmt;
         struct {
+            const char* var_start;
+            int var_length;
+            NovaExpr* start_expr;
+            NovaExpr* end_expr;
+            int inclusive;
+            NovaStmt* body; /* STMT_BLOCK */
+        } for_range;
+        struct {
             const char* name_start;
             int name_length;
             const char** params;
@@ -139,6 +172,18 @@ struct NovaStmt {
             int param_count;
             NovaStmt* body; /* STMT_BLOCK */
         } func_def;
+        struct {
+            const char* name_start;
+            int name_length;
+            NovaStmt** methods;
+            int method_count;
+        } class_def;
+        struct {
+            NovaStmt* try_block;
+            const char* err_var_start;
+            int err_var_length;
+            NovaStmt* catch_block;
+        } try_catch;
         struct {
             NovaStmt** items;
             int count;

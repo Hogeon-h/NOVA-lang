@@ -8,7 +8,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#define NOVA_HOST_MAX_SOURCE_BYTES (64L * 1024L * 1024L)
+#define NOVA_HOST_MAX_SOURCE_BYTES ((size_t)(64U * 1024U * 1024U))
 
 static int find_global_index(const NovaEnv* globals, const char* name) {
     if (!globals || !name) return -1;
@@ -64,14 +64,11 @@ static NovaValue make_native_val(NovaNativeFn fn) {
 }
 
 static int set_global_value(NovaEvaluator* eval, const char* name, NovaValue val) {
-    if (!eval || !eval->globals || !name) {
+    if (!eval || !eval->globals || !name || name[0] == '\0') {
         nova_free_value(&val);
         return 0;
     }
-    if (val.kind == VAL_NONE && val.as.string_val.chars == NULL && name[0] == '\0') {
-        nova_free_value(&val);
-        return 0;
-    }
+
     NovaEnv* g = eval->globals;
     int idx = find_global_index(g, name);
     if (idx >= 0) {
@@ -79,6 +76,7 @@ static int set_global_value(NovaEvaluator* eval, const char* name, NovaValue val
         g->values[idx] = val;
         return 1;
     }
+
     if (g->count >= g->capacity) {
         int next_cap = 8;
         if (g->capacity > 0) {
@@ -103,6 +101,7 @@ static int set_global_value(NovaEvaluator* eval, const char* name, NovaValue val
         g->values = next_vals;
         g->capacity = next_cap;
     }
+
     size_t len = strlen(name);
     char* copy = (char*)malloc(len + 1);
     if (!copy) {
@@ -154,7 +153,7 @@ int nova_host_eval_string(NovaEvaluator* eval, const char* source) {
 }
 
 int nova_host_eval_file(NovaEvaluator* eval, const char* path) {
-    if (!eval || !path) return 0;
+    if (!eval || !path || path[0] == '\0') return 0;
 
     struct stat st;
     if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
@@ -168,30 +167,39 @@ int nova_host_eval_file(NovaEvaluator* eval, const char* path) {
         fclose(fp);
         return 0;
     }
-    long size = ftell(fp);
-    if (size < 0 || size > NOVA_HOST_MAX_SOURCE_BYTES ||
-        (unsigned long)size >= (unsigned long)SIZE_MAX) {
+    long raw_size = ftell(fp);
+    if (raw_size < 0) {
+        fclose(fp);
+        return 0;
+    }
+    size_t size = (size_t)raw_size;
+    if (size > NOVA_HOST_MAX_SOURCE_BYTES || size >= SIZE_MAX) {
         fclose(fp);
         return 0;
     }
     rewind(fp);
 
-    char* buf = (char*)malloc((size_t)size + 1);
+    char* buf = (char*)malloc(size + 1);
     if (!buf) {
         fclose(fp);
         return 0;
     }
 
-    size_t read_n = fread(buf, 1, (size_t)size, fp);
-    fclose(fp);
-    if (read_n != (size_t)size) {
-        free(buf);
-        return 0;
+    if (size > 0) {
+        size_t read_n = fread(buf, 1, size, fp);
+        if (read_n != size) {
+            free(buf);
+            fclose(fp);
+            return 0;
+        }
     }
+    fclose(fp);
     buf[size] = '\0';
 
     int ok = nova_host_eval_string(eval, buf);
-    memset(buf, 0xAA, (size_t)size);
+    if (size > 0) {
+        memset(buf, 0xAA, size);
+    }
     free(buf);
     return ok;
 }
@@ -235,7 +243,12 @@ int nova_host_call_func(NovaEvaluator* eval, const char* func_name,
     if (idx < 0) return 0;
 
     NovaValue fn_val = eval->globals->values[idx];
-    if (fn_val.kind != VAL_FUNC && fn_val.kind != VAL_NATIVE_FUNC) return 0;
+    if (fn_val.kind != VAL_FUNC &&
+        fn_val.kind != VAL_NATIVE_FUNC &&
+        fn_val.kind != VAL_CLASS &&
+        fn_val.kind != VAL_BOUND_METHOD) {
+        return 0;
+    }
 
     NovaValue res = nova_call_value(eval, fn_val, argc, argv, 0);
     if (eval->had_error) {

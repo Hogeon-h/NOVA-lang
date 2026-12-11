@@ -24,7 +24,7 @@ int nova_host_get_number(const NovaEvaluator* eval, const char* name, double* ou
 int nova_host_set_string(NovaEvaluator* eval, const char* name, const char* value);
 int nova_host_get_string(const NovaEvaluator* eval, const char* name, const char** out_chars, int* out_len);
 
-/* NOVA로 정의된 make 함수 호출 (예: on_update, on_collision) */
+/* NOVA로 정의된 make 함수/호출 가능 객체 호출 (예: on_update, on_collision) */
 int nova_host_call_func(NovaEvaluator* eval, const char* func_name,
                         int argc, const NovaValue* argv, NovaValue* out_result);
 

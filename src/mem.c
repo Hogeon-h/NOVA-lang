@@ -3,6 +3,38 @@
 #include <stdlib.h>
 #include <string.h>
 
+static void nova_class_release(NovaClass* cls) {
+    if (!cls || cls->ref_count <= 0) return;
+    cls->ref_count--;
+    if (cls->ref_count > 0) return;
+    free(cls->name);
+    nova_env_release(cls->closure);
+    free(cls);
+}
+
+static void nova_instance_release(NovaInstance* inst) {
+    if (!inst || inst->ref_count <= 0) return;
+    inst->ref_count--;
+    if (inst->ref_count > 0) return;
+    for (int i = 0; i < inst->prop_count; i++) {
+        free(inst->prop_names[i]);
+        nova_free_value(&inst->prop_values[i]);
+    }
+    free(inst->prop_names);
+    free(inst->prop_values);
+    nova_class_release(inst->klass);
+    free(inst);
+}
+
+static void nova_bound_method_release(NovaBoundMethod* bm) {
+    if (!bm || bm->ref_count <= 0) return;
+    bm->ref_count--;
+    if (bm->ref_count > 0) return;
+    nova_free_value(&bm->receiver);
+    nova_free_value(&bm->method);
+    free(bm);
+}
+
 NovaValue nova_val_none(void) {
     NovaValue v;
     memset(&v, 0, sizeof(v));
@@ -63,7 +95,7 @@ NovaValue nova_val_func(const NovaStmt* decl, NovaEnv* closure) {
     v.kind = VAL_FUNC;
     v.as.func_val.decl = decl;
     v.as.func_val.closure = nova_env_retain(closure);
-    if (decl) {
+    if (decl && decl->kind == STMT_FUNC_DEF) {
         ((NovaStmt*)decl)->ref_count++;
     }
     return v;
@@ -82,10 +114,22 @@ NovaValue nova_clone_value(NovaValue src) {
         return out;
     }
     if (src.kind == VAL_FUNC) {
-        if (src.as.func_val.decl) {
+        if (src.as.func_val.decl && src.as.func_val.decl->kind == STMT_FUNC_DEF) {
             ((NovaStmt*)src.as.func_val.decl)->ref_count++;
         }
         nova_env_retain(src.as.func_val.closure);
+    } else if (src.kind == VAL_CLASS) {
+        if (src.as.class_val && src.as.class_val->ref_count > 0) {
+            src.as.class_val->ref_count++;
+        }
+    } else if (src.kind == VAL_INSTANCE) {
+        if (src.as.instance_val && src.as.instance_val->ref_count > 0) {
+            src.as.instance_val->ref_count++;
+        }
+    } else if (src.kind == VAL_BOUND_METHOD) {
+        if (src.as.bound_method_val && src.as.bound_method_val->ref_count > 0) {
+            src.as.bound_method_val->ref_count++;
+        }
     }
     return src;
 }
@@ -100,10 +144,21 @@ void nova_free_value(NovaValue* val) {
         nova_list_release(val->as.list_val);
         val->as.list_val = NULL;
     } else if (val->kind == VAL_FUNC) {
-        nova_free_stmt((NovaStmt*)val->as.func_val.decl);
+        if (val->as.func_val.decl && val->as.func_val.decl->kind == STMT_FUNC_DEF) {
+            nova_free_stmt((NovaStmt*)val->as.func_val.decl);
+        }
         nova_env_release(val->as.func_val.closure);
         val->as.func_val.decl = NULL;
         val->as.func_val.closure = NULL;
+    } else if (val->kind == VAL_CLASS) {
+        nova_class_release(val->as.class_val);
+        val->as.class_val = NULL;
+    } else if (val->kind == VAL_INSTANCE) {
+        nova_instance_release(val->as.instance_val);
+        val->as.instance_val = NULL;
+    } else if (val->kind == VAL_BOUND_METHOD) {
+        nova_bound_method_release(val->as.bound_method_val);
+        val->as.bound_method_val = NULL;
     }
     val->kind = VAL_NONE;
 }

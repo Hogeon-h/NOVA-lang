@@ -20,6 +20,11 @@ typedef enum {
     TOK_WHILE,
     TOK_FOR,
     TOK_IN,
+    TOK_TO,
+    TOK_TRY,
+    TOK_CATCH,
+    TOK_CLASS,
+    TOK_LAMBDA,
     TOK_RETURN,
     TOK_PASS,
     TOK_BREAK,
@@ -48,6 +53,7 @@ typedef enum {
     TOK_LTE,         /* <= */
     TOK_GT,          /* > */
     TOK_GTE,         /* >= */
+    TOK_DOT,         /* . */
     TOK_COLON,       /* : */
     TOK_COMMA,       /* , */
     TOK_LPAREN,      /* ( */

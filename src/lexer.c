@@ -72,6 +72,8 @@ static NovaTokenType identifier_type(const char* start, int length) {
             if (keyword_equals(start, length, "break")) return TOK_BREAK;
             break;
         case 'c':
+            if (keyword_equals(start, length, "catch")) return TOK_CATCH;
+            if (keyword_equals(start, length, "class")) return TOK_CLASS;
             if (keyword_equals(start, length, "continue")) return TOK_CONTINUE;
             break;
         case 'e':
@@ -85,6 +87,9 @@ static NovaTokenType identifier_type(const char* start, int length) {
         case 'i':
             if (keyword_equals(start, length, "if")) return TOK_IF;
             if (keyword_equals(start, length, "in")) return TOK_IN;
+            break;
+        case 'l':
+            if (keyword_equals(start, length, "lambda")) return TOK_LAMBDA;
             break;
         case 'm':
             if (keyword_equals(start, length, "make")) return TOK_MAKE;
@@ -103,6 +108,10 @@ static NovaTokenType identifier_type(const char* start, int length) {
             break;
         case 'r':
             if (keyword_equals(start, length, "return")) return TOK_RETURN;
+            break;
+        case 't':
+            if (keyword_equals(start, length, "to")) return TOK_TO;
+            if (keyword_equals(start, length, "try")) return TOK_TRY;
             break;
         case 'T':
             if (keyword_equals(start, length, "True")) return TOK_TRUE;
@@ -335,19 +344,21 @@ NovaToken nova_lexer_next(NovaLexer* lexer) {
     }
 
     switch (c) {
+        case '.':
+            return make_token(lexer, TOK_DOT, start, token_line);
         case '+':
             return make_token(lexer, match(lexer, '=') ? TOK_PLUS_EQ : TOK_PLUS, start, token_line);
         case '-':
             return make_token(lexer, match(lexer, '=') ? TOK_MINUS_EQ : TOK_MINUS, start, token_line);
         case '*':
-            return make_token(lexer, TOK_STAR, start, token_line);
+            return make_token(lexer, match(lexer, '=') ? TOK_STAR_EQ : TOK_STAR, start, token_line);
         case '/':
             if (match(lexer, '/')) {
-                return make_token(lexer, TOK_DSLASH, start, token_line);
+                return make_token(lexer, match(lexer, '=') ? TOK_DSLASH_EQ : TOK_DSLASH, start, token_line);
             }
-            return make_token(lexer, TOK_SLASH, start, token_line);
+            return make_token(lexer, match(lexer, '=') ? TOK_SLASH_EQ : TOK_SLASH, start, token_line);
         case '%':
-            return make_token(lexer, TOK_PERCENT, start, token_line);
+            return make_token(lexer, match(lexer, '=') ? TOK_PERCENT_EQ : TOK_PERCENT, start, token_line);
         case '^':
             return make_token(lexer, TOK_CARET, start, token_line);
         case '=':
