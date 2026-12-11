@@ -50,12 +50,6 @@ struct NovaInstance {
     int ref_count;
 };
 
-struct NovaBoundMethod {
-    NovaValue receiver; /* VAL_INSTANCE */
-    NovaValue method;   /* VAL_FUNC */
-    int ref_count;
-};
-
 struct NovaValue {
     NovaValueKind kind;
     union {
@@ -77,6 +71,12 @@ struct NovaValue {
     } as;
 };
 
+struct NovaBoundMethod {
+    NovaValue receiver; /* VAL_INSTANCE */
+    NovaValue method;   /* VAL_FUNC */
+    int ref_count;
+};
+
 struct NovaEnv {
     NovaEnv* parent;
     int ref_count;
@@ -92,6 +92,9 @@ struct NovaEvaluator {
     int had_error;
     int caught_error;
     char* last_error_msg;
+    int try_depth;  /* 지금 try 블록 안인지 (오류를 stderr 에 찍을지) */
+    int call_depth; /* 함수 호출 깊이 (너무 깊은 재귀를 막는다) */
+    const char* stack_base; /* 가장 바깥 호출 때의 C 스택 위치 (실제 스택 사용량 계산용) */
 };
 
 /* Evaluator lifecycle & execution */

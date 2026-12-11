@@ -5,7 +5,7 @@ SRCS    := $(wildcard src/*.c)
 TARGET  := nova
 ASAN_BIN:= nova_asan
 
-.PHONY: all asan test clean
+.PHONY: all asan test regress clean
 
 all: $(TARGET)
 
@@ -33,6 +33,9 @@ test: asan
 	fi; \
 	grep -q "Invalid mixed indentation" "$$TMP_DIR/indent.log" || { echo "[FAIL] missing Invalid mixed indentation:"; cat "$$TMP_DIR/indent.log"; exit 1; }; \
 	echo "All tests passed under ASan/UBSan/LSan!"
+
+regress: asan
+	python3 tests/regress.py ./$(ASAN_BIN)
 
 clean:
 	rm -f $(TARGET) $(ASAN_BIN)

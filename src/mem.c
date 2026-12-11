@@ -6,9 +6,14 @@
 static void nova_class_release(NovaClass* cls) {
     if (!cls || cls->ref_count <= 0) return;
     cls->ref_count--;
-    if (cls->ref_count > 0) return;
+    if (cls->ref_count > 0) {
+        /* 남은 참조가 정의된 env 의 변수 칸 하나뿐이면 그 env 와의 순환일 수 있다 */
+        if (cls->ref_count == 1) nova_env_try_break_cycle(cls->closure);
+        return;
+    }
     free(cls->name);
     nova_env_release(cls->closure);
+    if (cls->decl) nova_free_stmt((NovaStmt*)cls->decl);
     free(cls);
 }
 
@@ -89,15 +94,33 @@ NovaValue nova_val_list_take(NovaList* list) {
     return v;
 }
 
+/* 함수 값이 붙잡는 AST: make 는 NovaStmt(STMT_FUNC_DEF), lambda 는 NovaExpr(EXPR_LAMBDA).
+   두 구조체 모두 맨 앞이 kind 라서 kind 로 구분한다 (STMT_* 는 100 부터라 EXPR_* 와 안 겹침) */
+void nova_func_decl_retain(const NovaStmt* decl) {
+    if (!decl) return;
+    if (decl->kind == STMT_FUNC_DEF) {
+        ((NovaStmt*)decl)->ref_count++;
+    } else if (((const NovaExpr*)decl)->kind == EXPR_LAMBDA) {
+        nova_retain_expr((NovaExpr*)decl);
+    }
+}
+
+void nova_func_decl_release(const NovaStmt* decl) {
+    if (!decl) return;
+    if (decl->kind == STMT_FUNC_DEF) {
+        nova_free_stmt((NovaStmt*)decl);
+    } else if (((const NovaExpr*)decl)->kind == EXPR_LAMBDA) {
+        nova_free_expr((NovaExpr*)decl);
+    }
+}
+
 NovaValue nova_val_func(const NovaStmt* decl, NovaEnv* closure) {
     NovaValue v;
     memset(&v, 0, sizeof(v));
     v.kind = VAL_FUNC;
     v.as.func_val.decl = decl;
     v.as.func_val.closure = nova_env_retain(closure);
-    if (decl && decl->kind == STMT_FUNC_DEF) {
-        ((NovaStmt*)decl)->ref_count++;
-    }
+    nova_func_decl_retain(decl);
     return v;
 }
 
@@ -114,9 +137,7 @@ NovaValue nova_clone_value(NovaValue src) {
         return out;
     }
     if (src.kind == VAL_FUNC) {
-        if (src.as.func_val.decl && src.as.func_val.decl->kind == STMT_FUNC_DEF) {
-            ((NovaStmt*)src.as.func_val.decl)->ref_count++;
-        }
+        nova_func_decl_retain(src.as.func_val.decl);
         nova_env_retain(src.as.func_val.closure);
     } else if (src.kind == VAL_CLASS) {
         if (src.as.class_val && src.as.class_val->ref_count > 0) {
@@ -144,9 +165,7 @@ void nova_free_value(NovaValue* val) {
         nova_list_release(val->as.list_val);
         val->as.list_val = NULL;
     } else if (val->kind == VAL_FUNC) {
-        if (val->as.func_val.decl && val->as.func_val.decl->kind == STMT_FUNC_DEF) {
-            nova_free_stmt((NovaStmt*)val->as.func_val.decl);
-        }
+        nova_func_decl_release(val->as.func_val.decl);
         nova_env_release(val->as.func_val.closure);
         val->as.func_val.decl = NULL;
         val->as.func_val.closure = NULL;
@@ -328,6 +347,9 @@ static int nova_env_self_refs(const NovaEnv* env) {
     for (int i = 0; i < env->count; i++) {
         const NovaValue* v = &env->values[i];
         if (v->kind == VAL_FUNC && v->as.func_val.closure == env) n++;
+        /* 함수 안에서 정의한 class 도 같은 순환 (class 는 정의된 env 를 잡음). 이 칸 말고 붙잡는 곳이 없을 때만 */
+        else if (v->kind == VAL_CLASS && v->as.class_val &&
+                 v->as.class_val->closure == env && v->as.class_val->ref_count == 1) n++;
     }
     return n;
 }
@@ -339,10 +361,15 @@ void nova_env_release(NovaEnv* env) {
         nova_env_dispose(env);
         return;
     }
-    /* 순환 참조 정리: 함수 안에서 정의한 함수(make/lambda)는 자기가 정의된 env 를 클로저로 잡고,
-       그 env 는 그 함수를 변수로 들고 있어서 서로를 붙잡는다. 남은 참조가 전부 이런 자기 참조뿐이면
-       밖에서 이 env 에 닿을 방법이 없으므로 내용을 비워 순환을 끊는다.
-       함수가 밖으로 나갔으면(반환 · 다른 변수 · 리스트에 저장) 그 복사본이 참조를 하나 더 들고 있어서 여기 안 걸린다 */
+    nova_env_try_break_cycle(env);
+}
+
+/* 순환 참조 정리: 함수 안에서 정의한 함수(make/lambda)나 class 는 자기가 정의된 env 를 클로저로 잡고,
+   그 env 는 그것을 변수로 들고 있어서 서로를 붙잡는다. 남은 참조가 전부 이런 자기 참조뿐이면
+   밖에서 이 env 에 닿을 방법이 없으므로 내용을 비워 순환을 끊는다.
+   밖으로 나간 경우(반환 · 다른 변수 · 리스트에 저장)는 그 복사본이 참조를 하나 더 들고 있어서 여기 안 걸린다 */
+void nova_env_try_break_cycle(NovaEnv* env) {
+    if (!env || env->ref_count <= 0) return;
     if (env->ref_count <= env->count && env->ref_count == nova_env_self_refs(env)) {
         env->ref_count++; /* 비우는 동안 해제되지 않게 */
         nova_env_clear_entries(env);

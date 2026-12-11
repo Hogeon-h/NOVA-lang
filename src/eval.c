@@ -1,5 +1,8 @@
 #include "eval.h"
 #include "mem.h"
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -38,12 +41,13 @@ static int env_get_in_eval(const NovaEvaluator* eval, const NovaEnv* env,
                            const char* name, int len, NovaValue* out);
 static void runtime_error(NovaEvaluator* eval, int line, const char* msg);
 static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr);
+#if defined(_MSC_VER)
+#define NOVA_NOINLINE __declspec(noinline)
+#else
+#define NOVA_NOINLINE __attribute__((noinline))
+#endif
 static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt);
-static NovaValue nova_call_value_kw(NovaEvaluator* eval, NovaValue callee,
-                                    int argc, const NovaValue* argv,
-                                    const char* const* arg_names,
-                                    const int* arg_name_lens,
-                                    int line);
+static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt);
 
 /* --- OOP / Lambda / Error Helpers --- */
 
@@ -56,6 +60,7 @@ static NovaValue make_class_value(const NovaStmt* decl, NovaEnv* closure) {
         closure->ref_count++;
     }
     cls->decl = decl;
+    if (decl) ((NovaStmt*)decl)->ref_count++; /* 프로그램 AST 가 지워져도 클래스(메서드 정의)는 살아 있게 */
     cls->ref_count = 1;
 
     NovaValue v;
@@ -143,7 +148,7 @@ static int instance_set_prop(NovaEvaluator* eval, NovaInstance* inst,
 
 static const NovaStmt* class_find_method(const NovaClass* cls, const char* name, int len) {
     if (!cls || !cls->decl || cls->decl->kind != STMT_CLASS_DEF) return NULL;
-    const NovaStmt* const* methods = cls->decl->as.class_def.methods;
+    NovaStmt* const* methods = cls->decl->as.class_def.methods;
     int count = cls->decl->as.class_def.method_count;
     for (int i = 0; i < count; i++) {
         const NovaStmt* m = methods[i];
@@ -247,6 +252,7 @@ static int env_is_declared_global(const NovaEnv* env, const char* name, int len)
 }
 
 static int env_find_local(const NovaEnv* env, const char* name, int len);
+static int resolve_index(long n, double raw_idx, long* out_idx);
 
 static void env_declare_global(NovaEvaluator* eval, NovaEnv* env, const char* name, int len, int line) {
     if (!eval || !env || !name || len <= 0) return;
@@ -454,6 +460,109 @@ static int cow_prepare_var_list(NovaEvaluator* eval, NovaEnv* env,
     }
     if (write_env && name && len >= 0) {
         env_set_local(write_env, name, len, *target_val);
+    }
+    return 1;
+}
+
+/* lvalue 식(변수 · m[i] · obj.prop 와 그 조합)이 가리키는 실제 값 칸을 찾는다.
+   가는 길에 공유된 리스트(ref_count > 1)는 그 칸 안에서 복사(CoW)해 두므로, 돌려준 칸의 리스트는 바로 고쳐도 된다.
+   임시 값이라 칸이 없으면 NULL (오류 아님) */
+static NovaValue* resolve_mut_slot(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* e, int line) {
+    if (!e || eval->had_error) return NULL;
+    if (e->kind == EXPR_VAR) {
+        const char* name = e->as.ident.start;
+        int len = e->as.ident.length;
+        NovaEnv* w = resolve_target_env_for_name(eval, env, name, len);
+        if (w == env && env_find_local(env, name, len) < 0) {
+            NovaEnv* owner = env ? env->parent : NULL;
+            while (owner && env_find_local(owner, name, len) < 0) owner = owner->parent;
+            if (owner) w = owner;
+        }
+        if (!w) return NULL;
+        int idx = env_find_local(w, name, len);
+        return idx >= 0 ? &w->values[idx] : NULL;
+    }
+    if (e->kind == EXPR_INDEX) {
+        /* 인덱스를 먼저 계산 (함수 호출 등으로 리스트가 바뀌어도 칸 포인터가 안 깨지게) */
+        NovaValue iv = eval_expr(eval, env, e->as.index.index);
+        if (eval->had_error || iv.kind != VAL_NUMBER) {
+            nova_free_value(&iv);
+            return NULL;
+        }
+        double raw = iv.as.number_val;
+        nova_free_value(&iv);
+        NovaValue* parent = resolve_mut_slot(eval, env, e->as.index.target, line);
+        if (!parent || parent->kind != VAL_LIST || !parent->as.list_val) return NULL;
+        if (parent->as.list_val->ref_count > 1 &&
+            !nova_list_detach_for_mutation(&parent->as.list_val)) {
+            runtime_error(eval, line, "Out of memory detaching shared list");
+            return NULL;
+        }
+        long i = 0;
+        if (!resolve_index(parent->as.list_val->count, raw, &i)) return NULL;
+        return &parent->as.list_val->items[i];
+    }
+    if (e->kind == EXPR_GET_PROP) {
+        NovaValue obj = eval_expr(eval, env, e->as.prop.target);
+        if (eval->had_error || obj.kind != VAL_INSTANCE || !obj.as.instance_val) {
+            nova_free_value(&obj);
+            return NULL;
+        }
+        NovaInstance* inst = obj.as.instance_val;
+        NovaValue* slot = NULL;
+        /* 다른 곳(변수 등)에서도 들고 있는 객체여야 칸이 계속 살아 있다 */
+        if (inst->ref_count > 1) {
+            for (int k = 0; k < inst->prop_count; k++) {
+                if ((int)strlen(inst->prop_names[k]) == e->as.prop.name_length &&
+                    strncmp(inst->prop_names[k], e->as.prop.name_start, (size_t)e->as.prop.name_length) == 0) {
+                    slot = &inst->prop_values[k];
+                    break;
+                }
+            }
+        }
+        nova_free_value(&obj);
+        return slot;
+    }
+    return NULL;
+}
+
+/* push/pop/insert/sort/m[i] = v 처럼 리스트를 그 자리에서 고치기 전에 부른다.
+   target 은 arg 식을 계산한 값 (리스트). 성공하면 target 이 원래 칸의 리스트와 같은 것을 가리킨다 */
+static int cow_prepare_target(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* arg,
+                              NovaValue* target, int line) {
+    if (arg && arg->kind == EXPR_VAR) {
+        return cow_prepare_var_list(eval, env, arg->as.ident.start, arg->as.ident.length, target, line);
+    }
+    if (arg && (arg->kind == EXPR_INDEX || arg->kind == EXPR_GET_PROP) &&
+        target->kind == VAL_LIST && target->as.list_val) {
+        NovaList* seen = target->as.list_val;
+        /* 칸을 찾는 동안 우리 임시 참조가 끼지 않게 먼저 놓는다 */
+        nova_list_retain(seen);
+        nova_free_value(target);
+        *target = nova_val_none();
+        NovaValue* slot = resolve_mut_slot(eval, env, arg, line);
+        if (eval->had_error) {
+            nova_list_release(seen);
+            return 0;
+        }
+        if (slot && slot->kind == VAL_LIST && slot->as.list_val == seen) {
+            nova_list_release(seen);
+            if (slot->as.list_val->ref_count > 1 &&
+                !nova_list_detach_for_mutation(&slot->as.list_val)) {
+                runtime_error(eval, line, "Out of memory detaching shared list");
+                return 0;
+            }
+            *target = nova_clone_value(*slot);
+            return 1;
+        }
+        /* 칸을 못 찾음 (임시 값): 예전처럼 복사본에만 반영 */
+        target->kind = VAL_LIST;
+        target->as.list_val = seen;
+    }
+    if (target->kind == VAL_LIST && target->as.list_val && target->as.list_val->ref_count > 1 &&
+        !nova_list_detach_for_mutation(&target->as.list_val)) {
+        runtime_error(eval, line, "Out of memory detaching shared list");
+        return 0;
     }
     return 1;
 }
@@ -787,7 +896,9 @@ static void runtime_error(NovaEvaluator* eval, int line, const char* msg) {
     eval->had_error = 1;
     eval->caught_error = 1;
     set_last_error_msg(eval, msg);
-    fprintf(stderr, "[line %d] Runtime error: %s\n", line, msg);
+    if (eval->try_depth <= 0) { /* try 안에서 잡힐 오류는 화면에 안 찍는다 */
+        fprintf(stderr, "[line %d] Runtime error: %s\n", line, msg);
+    }
 }
 
 static int values_equal(NovaValue a, NovaValue b) {
@@ -1598,7 +1709,55 @@ static int find_param_index(const char* const* params, const int* param_lens,
     return -1;
 }
 
-static NovaValue nova_call_value_kw(NovaEvaluator* eval, NovaValue callee,
+static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
+                                    int argc, const NovaValue* argv,
+                                    const char* const* arg_names,
+                                    const int* arg_name_lens,
+                                    int line);
+
+/* 재귀가 너무 깊으면 C 스택이 넘쳐 호스트(게임)까지 죽는다 → 그 전에 NOVA 오류로 멈춘다.
+   호출 경로마다 스택을 쓰는 양이 달라서(2KB ~ 10KB) 호출 횟수 대신 실제로 쓴 스택 크기로 막는다.
+   기본 512KB: 윈도우 기본 스레드 스택(1MB)의 절반이라 호스트 몫이 남는다.
+   호스트가 스택을 키웠으면 컴파일 때 -DNOVA_MAX_STACK_BYTES=... 로 올릴 수 있다 */
+#ifndef NOVA_MAX_STACK_BYTES
+#if defined(__SANITIZE_ADDRESS__)
+#define NOVA_MAX_STACK_BYTES (4 * 1024 * 1024) /* ASan 빌드는 프레임이 훨씬 커서 (테스트용, 메인 스레드 8MB) */
+#else
+#define NOVA_MAX_STACK_BYTES (512 * 1024)
+#endif
+#endif
+#ifndef NOVA_MAX_CALL_DEPTH
+#define NOVA_MAX_CALL_DEPTH 1000
+#endif
+
+NovaValue nova_call_value_kw(NovaEvaluator* eval, NovaValue callee,
+                             int argc, const NovaValue* argv,
+                             const char* const* arg_names,
+                             const int* arg_name_lens,
+                             int line) {
+    /* 지역 변수 주소 대신 프레임 주소: ASan 은 지역 변수를 가짜 스택(힙)에 두기도 해서 */
+#if defined(_MSC_VER)
+    const char* here = (const char*)_AddressOfReturnAddress();
+#else
+    const char* here = (const char*)__builtin_frame_address(0);
+#endif
+    if (eval->call_depth == 0 || !eval->stack_base) {
+        eval->stack_base = here;
+    }
+    ptrdiff_t used = eval->stack_base - here;
+    if (used < 0) used = -used; /* 스택이 위로 자라는 환경도 */
+    if (eval->call_depth >= NOVA_MAX_CALL_DEPTH || used > (ptrdiff_t)NOVA_MAX_STACK_BYTES) {
+        runtime_error(eval, line, "Maximum recursion depth exceeded");
+        return nova_val_none();
+    }
+    eval->call_depth++;
+    NovaValue r = call_value_kw_impl(eval, callee, argc, argv, arg_names, arg_name_lens, line);
+    eval->call_depth--;
+    if (eval->call_depth == 0) eval->stack_base = NULL;
+    return r;
+}
+
+static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
                                     int argc, const NovaValue* argv,
                                     const char* const* arg_names,
                                     const int* arg_name_lens,
@@ -1624,7 +1783,7 @@ static NovaValue nova_call_value_kw(NovaEvaluator* eval, NovaValue callee,
             NovaValue init_fn = nova_val_func(init_decl, cls->closure ? cls->closure : eval->globals);
             NovaValue bound_init = make_bound_method_value(inst_val, init_fn);
             nova_free_value(&init_fn);
-            NovaValue init_ret = nova_call_value_kw(eval, bound_init, argc, argv,
+            NovaValue init_ret = call_value_kw_impl(eval, bound_init, argc, argv,
                                                    arg_names, arg_name_lens, line);
             nova_free_value(&init_ret);
             nova_free_value(&bound_init);
@@ -1666,7 +1825,7 @@ static NovaValue nova_call_value_kw(NovaEvaluator* eval, NovaValue callee,
             full_names[i + 1] = arg_names ? arg_names[i] : NULL;
             full_lens[i + 1] = arg_name_lens ? arg_name_lens[i] : 0;
         }
-        NovaValue out = nova_call_value_kw(eval, bm->method, total_argc, full_argv,
+        NovaValue out = call_value_kw_impl(eval, bm->method, total_argc, full_argv,
                                            full_names, full_lens, line);
         free(full_argv);
         free(full_names);
@@ -1888,13 +2047,30 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 5 &&
         strncmp(expr->as.call.callee->as.ident.start, "print", 5) == 0) {
-        for (int i = 0; i < expr->as.call.arg_count; i++) {
-            if (i > 0) putchar(' ');
-            NovaValue arg_val = eval_expr(eval, env, expr->as.call.args[i]);
-            nova_print_value(arg_val);
-            nova_free_value(&arg_val);
+        /* 인자를 전부 계산한 뒤에 출력 (중간에 오류가 나면 아무것도 안 찍는다, Python 과 같음) */
+        int n = expr->as.call.arg_count;
+        NovaValue* vals = n > 0 ? (NovaValue*)calloc((size_t)n, sizeof(NovaValue)) : NULL;
+        if (n > 0 && !vals) {
+            runtime_error(eval, expr->line, "Out of memory in print()");
+            return nova_val_none();
         }
-        putchar('\n');
+        int got = 0;
+        for (; got < n; got++) {
+            vals[got] = eval_expr(eval, env, expr->as.call.args[got]);
+            if (eval->had_error) {
+                got++;
+                break;
+            }
+        }
+        if (!eval->had_error) {
+            for (int i = 0; i < n; i++) {
+                if (i > 0) putchar(' ');
+                nova_print_value(vals[i]);
+            }
+            putchar('\n');
+        }
+        for (int i = 0; i < got; i++) nova_free_value(&vals[i]);
+        free(vals);
         return nova_val_none();
     }
 
@@ -2068,17 +2244,9 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             runtime_error(eval, expr->line, "sort() requires a list");
         } else {
             const NovaExpr* arg0 = expr->as.call.args[0];
-            if (arg0->kind == EXPR_VAR) {
-                if (!cow_prepare_var_list(eval, env, arg0->as.ident.start,
-                                          arg0->as.ident.length, &target, expr->line)) {
+            if (!cow_prepare_target(eval, env, arg0, &target, expr->line)) {
                     nova_free_value(&target);
                     return nova_val_none();
-                }
-            } else if (target.as.list_val->ref_count > 1 &&
-                       !nova_list_detach_for_mutation(&target.as.list_val)) {
-                runtime_error(eval, expr->line, "Out of memory detaching shared list in sort()");
-                nova_free_value(&target);
-                return nova_val_none();
             }
             if (!list_sort_in_place(target.as.list_val)) {
                 runtime_error(eval, expr->line, "sort() requires a homogeneous list of numbers or strings");
@@ -2129,14 +2297,31 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
           strncmp(expr->as.call.callee->as.ident.start, "ceil", 4) == 0))) {
         const char* name = expr->as.call.callee->as.ident.start;
         int len = expr->as.call.callee->as.ident.length;
-        if (expr->as.call.arg_count != 1) {
-            runtime_error(eval, expr->line, "Math function takes 1 argument");
+        int is_round = (len == 5 && strncmp(name, "round", 5) == 0);
+        if (!(expr->as.call.arg_count == 1 || (is_round && expr->as.call.arg_count == 2))) {
+            runtime_error(eval, expr->line, is_round ? "round() takes 1 or 2 arguments"
+                                                     : "Math function takes 1 argument");
             return nova_val_none();
         }
         NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
         if (eval->had_error) {
             nova_free_value(&target);
             return nova_val_none();
+        }
+        /* round(x, digits): 소수점 아래 자리수 (랩 타임 등) */
+        double digits = 0;
+        if (expr->as.call.arg_count == 2) {
+            NovaValue d = eval_expr(eval, env, expr->as.call.args[1]);
+            if (eval->had_error || d.kind != VAL_NUMBER) {
+                if (!eval->had_error) runtime_error(eval, expr->line, "round() digits must be a number");
+                nova_free_value(&d);
+                nova_free_value(&target);
+                return nova_val_none();
+            }
+            digits = d.as.number_val;
+            if (digits < 0) digits = 0;
+            if (digits > 15) digits = 15;
+            digits = floor(digits);
         }
         NovaValue res = nova_val_none();
         if (target.kind != VAL_NUMBER) {
@@ -2149,6 +2334,9 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
                 res = nova_val_number(floor(x));
             } else if (len == 4 && strncmp(name, "ceil", 4) == 0) {
                 res = nova_val_number(ceil(x));
+            } else if (digits > 0) {
+                double scale = pow(10.0, digits);
+                res = nova_val_number(round(x * scale) / scale);
             } else {
                 res = nova_val_number(round(x));
             }
@@ -2403,19 +2591,10 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             runtime_error(eval, expr->line, "push() first argument must be a list");
         } else {
             const NovaExpr* arg0 = expr->as.call.args[0];
-            if (arg0->kind == EXPR_VAR) {
-                if (!cow_prepare_var_list(eval, env, arg0->as.ident.start,
-                                          arg0->as.ident.length, &target, expr->line)) {
+            if (!cow_prepare_target(eval, env, arg0, &target, expr->line)) {
                     nova_free_value(&item);
                     nova_free_value(&target);
                     return nova_val_none();
-                }
-            } else if (target.as.list_val->ref_count > 1 &&
-                       !nova_list_detach_for_mutation(&target.as.list_val)) {
-                runtime_error(eval, expr->line, "Out of memory detaching shared list in push()");
-                nova_free_value(&item);
-                nova_free_value(&target);
-                return nova_val_none();
             }
             if (!nova_list_append(target.as.list_val, item)) {
                 runtime_error(eval, expr->line, "Out of memory pushing to list");
@@ -2446,17 +2625,9 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             runtime_error(eval, expr->line, "pop() from an empty list");
         } else {
             const NovaExpr* arg0 = expr->as.call.args[0];
-            if (arg0->kind == EXPR_VAR) {
-                if (!cow_prepare_var_list(eval, env, arg0->as.ident.start,
-                                          arg0->as.ident.length, &target, expr->line)) {
+            if (!cow_prepare_target(eval, env, arg0, &target, expr->line)) {
                     nova_free_value(&target);
                     return nova_val_none();
-                }
-            } else if (target.as.list_val->ref_count > 1 &&
-                       !nova_list_detach_for_mutation(&target.as.list_val)) {
-                runtime_error(eval, expr->line, "Out of memory detaching shared list in pop()");
-                nova_free_value(&target);
-                return nova_val_none();
             }
             NovaList* list = target.as.list_val;
             int last_idx = list->count - 1;
@@ -2485,17 +2656,9 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             runtime_error(eval, expr->line, "clear() requires a list");
         } else {
             const NovaExpr* arg0 = expr->as.call.args[0];
-            if (arg0->kind == EXPR_VAR) {
-                if (!cow_prepare_var_list(eval, env, arg0->as.ident.start,
-                                          arg0->as.ident.length, &target, expr->line)) {
+            if (!cow_prepare_target(eval, env, arg0, &target, expr->line)) {
                     nova_free_value(&target);
                     return nova_val_none();
-                }
-            } else if (target.as.list_val->ref_count > 1 &&
-                       !nova_list_detach_for_mutation(&target.as.list_val)) {
-                runtime_error(eval, expr->line, "Out of memory detaching shared list in clear()");
-                nova_free_value(&target);
-                return nova_val_none();
             }
             nova_list_clear_items(target.as.list_val);
         }
@@ -2572,21 +2735,11 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
                 runtime_error(eval, expr->line, "insert() index out of range");
             } else {
                 const NovaExpr* arg0 = expr->as.call.args[0];
-                if (arg0->kind == EXPR_VAR) {
-                    if (!cow_prepare_var_list(eval, env, arg0->as.ident.start,
-                                              arg0->as.ident.length, &target, expr->line)) {
+                if (!cow_prepare_target(eval, env, arg0, &target, expr->line)) {
                         nova_free_value(&item);
                         nova_free_value(&idx_val);
                         nova_free_value(&target);
                         return nova_val_none();
-                    }
-                } else if (target.as.list_val->ref_count > 1 &&
-                           !nova_list_detach_for_mutation(&target.as.list_val)) {
-                    runtime_error(eval, expr->line, "Out of memory detaching shared list in insert()");
-                    nova_free_value(&item);
-                    nova_free_value(&idx_val);
-                    nova_free_value(&target);
-                    return nova_val_none();
                 }
                 if (!nova_list_insert_at(target.as.list_val, (int)idx, item)) {
                     runtime_error(eval, expr->line, "Out of memory inserting into list");
@@ -2657,19 +2810,10 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             runtime_error(eval, expr->line, "remove() first argument must be a list");
         } else {
             const NovaExpr* arg0 = expr->as.call.args[0];
-            if (arg0->kind == EXPR_VAR) {
-                if (!cow_prepare_var_list(eval, env, arg0->as.ident.start,
-                                          arg0->as.ident.length, &target, expr->line)) {
+            if (!cow_prepare_target(eval, env, arg0, &target, expr->line)) {
                     nova_free_value(&item);
                     nova_free_value(&target);
                     return nova_val_none();
-                }
-            } else if (target.as.list_val->ref_count > 1 &&
-                       !nova_list_detach_for_mutation(&target.as.list_val)) {
-                runtime_error(eval, expr->line, "Out of memory detaching shared list in remove()");
-                nova_free_value(&item);
-                nova_free_value(&target);
-                return nova_val_none();
             }
             res = nova_val_bool(list_remove_value(target.as.list_val, item));
         }
@@ -3323,6 +3467,7 @@ static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             memset(&fn, 0, sizeof(fn));
             fn.kind = VAL_FUNC;
             fn.as.func_val.decl = (const NovaStmt*)expr;
+            nova_func_decl_retain(fn.as.func_val.decl);
             fn.as.func_val.closure = env;
             if (env) {
                 env->ref_count++;
@@ -3357,7 +3502,56 @@ static NovaExecResult exec_flow(NovaFlowKind flow, NovaValue v) {
     return r;
 }
 
+/* 재귀 경로에 자주 오는 문장(블록 · if · return · 식 · while)만 여기서 처리해서 C 스택 프레임을 작게 유지한다.
+   나머지는 큰 exec_stmt_slow 로 (그 함수는 지역 변수가 많아 프레임이 1KB 넘음) */
 static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt) {
+    if (!stmt || eval->had_error) {
+        return exec_normal(nova_val_none());
+    }
+    switch (stmt->kind) {
+        case STMT_PASS:
+            return exec_normal(nova_val_none());
+        case STMT_EXPR: {
+            NovaValue v = eval_expr(eval, env, stmt->as.expr);
+            nova_free_value(&v);
+            return exec_normal(nova_val_none());
+        }
+        case STMT_RETURN: {
+            NovaValue ret = stmt->as.return_value
+                                ? eval_expr(eval, env, stmt->as.return_value)
+                                : nova_val_none();
+            return exec_return(ret);
+        }
+        case STMT_IF: {
+            NovaValue cond = eval_expr(eval, env, stmt->as.if_stmt.condition);
+            int branch_true = is_truthy(cond);
+            nova_free_value(&cond);
+            if (eval->had_error) return exec_normal(nova_val_none());
+            if (branch_true) {
+                return exec_stmt(eval, env, stmt->as.if_stmt.then_branch);
+            }
+            if (stmt->as.if_stmt.else_branch) {
+                return exec_stmt(eval, env, stmt->as.if_stmt.else_branch);
+            }
+            return exec_normal(nova_val_none());
+        }
+        case STMT_BLOCK: {
+            for (int i = 0; i < stmt->as.block.count; i++) {
+                if (eval->had_error) break;
+                NovaExecResult r = exec_stmt(eval, env, stmt->as.block.items[i]);
+                if (r.flow != FLOW_NORMAL) {
+                    return r;
+                }
+                nova_free_value(&r.value);
+            }
+            return exec_normal(nova_val_none());
+        }
+        default:
+            return exec_stmt_slow(eval, env, stmt);
+    }
+}
+
+static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt) {
     if (!stmt || eval->had_error) {
         return exec_normal(nova_val_none());
     }
@@ -3475,21 +3669,11 @@ static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStm
                     runtime_error(eval, stmt->line, "List index out of range");
                 } else {
                     const NovaExpr* t_expr = stmt->as.index_assign.target;
-                    if (t_expr && t_expr->kind == EXPR_VAR) {
-                        if (!cow_prepare_var_list(eval, env, t_expr->as.ident.start,
-                                                  t_expr->as.ident.length, &target, stmt->line)) {
+                    if (!cow_prepare_target(eval, env, t_expr, &target, stmt->line)) {
                             nova_free_value(&rhs);
                             nova_free_value(&idx_val);
                             nova_free_value(&target);
                             return exec_normal(nova_val_none());
-                        }
-                    } else if (target.as.list_val->ref_count > 1 &&
-                               !nova_list_detach_for_mutation(&target.as.list_val)) {
-                        runtime_error(eval, stmt->line, "Out of memory detaching shared list in index assignment");
-                        nova_free_value(&rhs);
-                        nova_free_value(&idx_val);
-                        nova_free_value(&target);
-                        return exec_normal(nova_val_none());
                     }
 
                     NovaList* list = target.as.list_val;
@@ -3791,7 +3975,9 @@ static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStm
             eval->had_error = 0;
             eval->caught_error = 0;
 
+            eval->try_depth++;
             NovaExecResult try_res = exec_stmt(eval, env, stmt->as.try_catch.try_block);
+            eval->try_depth--;
             if (eval->had_error || eval->caught_error) {
                 nova_free_value(&try_res.value);
                 const char* err_msg = eval->last_error_msg ? eval->last_error_msg : "Runtime error";
@@ -3843,6 +4029,9 @@ void nova_evaluator_init(NovaEvaluator* eval) {
     eval->had_error = 0;
     eval->caught_error = 0;
     eval->last_error_msg = NULL;
+    eval->try_depth = 0;
+    eval->call_depth = 0;
+    eval->stack_base = NULL;
 }
 
 void nova_evaluator_free(NovaEvaluator* eval) {
