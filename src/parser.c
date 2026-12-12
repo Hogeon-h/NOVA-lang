@@ -138,6 +138,7 @@ static NovaExpr* new_expr(NovaExprKind kind, int line) {
     if (!expr) return NULL;
     expr->kind = kind;
     expr->line = line;
+    expr->ref_count = 1;
     return expr;
 }
 
@@ -347,6 +348,8 @@ static void program_add_stmt(NovaParser* parser, NovaProgram* prog, NovaStmt* st
     }
     prog->statements[prog->count++] = stmt;
 }
+
+static NovaExpr* parse_expr(NovaParser* parser);
 
 static int append_param_to_list(NovaParser* parser, const char*** params, int** param_lens,
                                  NovaExpr*** defaults, int* param_count,
@@ -1964,8 +1967,20 @@ void nova_print_program(const NovaProgram* program, int indent) {
     }
 }
 
+void nova_retain_expr(NovaExpr* expr) {
+    if (expr) expr->ref_count++;
+}
+
+void nova_free_expr(NovaExpr* expr) {
+    free_expr(expr);
+}
+
 static void free_expr(NovaExpr* expr) {
     if (!expr) return;
+    expr->ref_count--;
+    if (expr->ref_count > 0) {
+        return; /* 아직 lambda 값이 들고 있음 */
+    }
     switch (expr->kind) {
         case EXPR_LITERAL_STRING:
             free((void*)expr->as.string_val.start);

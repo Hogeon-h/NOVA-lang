@@ -82,6 +82,8 @@ static NovaTokenType identifier_type(const char* start, int length) {
             break;
         case 'f':
             if (keyword_equals(start, length, "for")) return TOK_FOR;
+            break;
+        case 'F':
             if (keyword_equals(start, length, "False")) return TOK_FALSE;
             break;
         case 'i':

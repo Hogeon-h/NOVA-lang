@@ -31,4 +31,9 @@ void nova_env_clear_entries(NovaEnv* env);
 
 char* nova_dup_n(const char* s, int len);
 
+void nova_func_decl_retain(const NovaStmt* decl);
+void nova_func_decl_release(const NovaStmt* decl);
+
+void nova_env_try_break_cycle(NovaEnv* env);
+
 #endif

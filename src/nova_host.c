@@ -132,6 +132,9 @@ int nova_host_register_fn(NovaEvaluator* eval, const char* name, NovaNativeFn fn
 
 int nova_host_eval_string(NovaEvaluator* eval, const char* source) {
     if (!eval || !source) return 0;
+    /* 호스트 호출마다 새로 시작: 이전 호출의 오류 때문에 계속 막히지 않게 (오류 내용은 last_error_msg 에 남음) */
+    eval->had_error = 0;
+    eval->caught_error = 0;
 
     NovaLexer lexer;
     nova_lexer_init(&lexer, source);
@@ -238,7 +241,10 @@ int nova_host_get_string(const NovaEvaluator* eval, const char* name, const char
 
 int nova_host_call_func(NovaEvaluator* eval, const char* func_name,
                         int argc, const NovaValue* argv, NovaValue* out_result) {
-    if (!eval || !eval->globals || !func_name || eval->had_error) return 0;
+    if (!eval || !eval->globals || !func_name) return 0;
+    /* 한 번 오류가 나도 다음 프레임 호출은 다시 돈다 */
+    eval->had_error = 0;
+    eval->caught_error = 0;
     int idx = find_global_index(eval->globals, func_name);
     if (idx < 0) return 0;
 
