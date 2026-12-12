@@ -85,6 +85,7 @@ typedef struct {
     int indent_stack[NOVA_MAX_INDENT_DEPTH];
     int indent_top;
     int pending_dedents;
+    int nest; /* ( [ 안의 깊이: 안에서는 줄바꿈 · 들여쓰기를 무시 (Python 처럼 여러 줄 호출 · 리스트) */
 } NovaLexer;
 
 void nova_lexer_init(NovaLexer* lexer, const char* source);

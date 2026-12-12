@@ -288,6 +288,7 @@ void nova_lexer_init(NovaLexer* lexer, const char* source) {
     lexer->at_line_start = 1;
     lexer->indent_stack[0] = 0;
     lexer->indent_top = 0;
+    lexer->nest = 0;
     lexer->pending_dedents = 0;
 }
 
@@ -329,6 +330,10 @@ NovaToken nova_lexer_next(NovaLexer* lexer) {
 
     if (c == '\n') {
         lexer->line++;
+        if (lexer->nest > 0) {
+            /* 괄호 안의 줄바꿈은 이어지는 줄 (다음 줄 들여쓰기도 상관없음) */
+            return nova_lexer_next(lexer);
+        }
         lexer->at_line_start = 1;
         return make_token(lexer, TOK_NEWLINE, start, token_line);
     }
@@ -379,16 +384,25 @@ NovaToken nova_lexer_next(NovaLexer* lexer) {
         case ',':
             return make_token(lexer, TOK_COMMA, start, token_line);
         case '(':
-            return make_token(lexer, TOK_LPAREN, start, token_line);
+            lexer->nest++; return make_token(lexer, TOK_LPAREN, start, token_line);
         case ')':
+            if (lexer->nest > 0) {
+                lexer->nest--;
+            }
             return make_token(lexer, TOK_RPAREN, start, token_line);
         case '[':
-            return make_token(lexer, TOK_LBRACKET, start, token_line);
+            lexer->nest++; return make_token(lexer, TOK_LBRACKET, start, token_line);
         case ']':
+            if (lexer->nest > 0) {
+                lexer->nest--;
+            }
             return make_token(lexer, TOK_RBRACKET, start, token_line);
         case '{':
-            return make_token(lexer, TOK_LBRACE, start, token_line);
+            lexer->nest++; return make_token(lexer, TOK_LBRACE, start, token_line);
         case '}':
+            if (lexer->nest > 0) {
+                lexer->nest--;
+            }
             return make_token(lexer, TOK_RBRACE, start, token_line);
         default:
             return error_token("Unexpected character", token_line);
