@@ -8,6 +8,11 @@
 #include <string.h>
 #include <sys/stat.h>
 
+/* MSVC 에는 S_ISDIR 가 없다 */
+#if !defined(S_ISDIR) && defined(_S_IFMT) && defined(_S_IFDIR)
+#define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
+#endif
+
 #define NOVA_HOST_MAX_SOURCE_BYTES ((size_t)(64U * 1024U * 1024U))
 
 static int find_global_index(const NovaEnv* globals, const char* name) {
@@ -135,6 +140,8 @@ int nova_host_eval_string(NovaEvaluator* eval, const char* source) {
     /* 호스트 호출마다 새로 시작: 이전 호출의 오류 때문에 계속 막히지 않게 (오류 내용은 last_error_msg 에 남음) */
     eval->had_error = 0;
     eval->caught_error = 0;
+    eval->steps = 0;
+    eval->aborted = 0;
 
     NovaLexer lexer;
     nova_lexer_init(&lexer, source);
@@ -245,6 +252,8 @@ int nova_host_call_func(NovaEvaluator* eval, const char* func_name,
     /* 한 번 오류가 나도 다음 프레임 호출은 다시 돈다 */
     eval->had_error = 0;
     eval->caught_error = 0;
+    eval->steps = 0;
+    eval->aborted = 0;
     int idx = find_global_index(eval->globals, func_name);
     if (idx < 0) return 0;
 
@@ -268,4 +277,10 @@ int nova_host_call_func(NovaEvaluator* eval, const char* func_name,
         nova_free_value(&res);
     }
     return 1;
+}
+/* 호스트 호출(eval_string · eval_file · call_func) 한 번에 실행할 수 있는 문장 수. 0 = 무제한 (기본).
+   넘으면 "Step limit exceeded" 오류로 멈추고 try 로 잡을 수 없다 → 스크립트의 무한 루프가 게임을 멈추지 못한다 */
+void nova_host_set_step_limit(NovaEvaluator* eval, long long max_steps) {
+    if (!eval) return;
+    eval->max_steps = max_steps > 0 ? max_steps : 0;
 }

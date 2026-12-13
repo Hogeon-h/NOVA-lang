@@ -99,7 +99,7 @@ print(numbers)
 - `if`, `elif`, `else`
 - `while` loops
 - `for ... in` loops over lists and strings
-- Numeric loops: `for i in range(n)`, `for i in range(a, b)`, `for i in 1 to 10` (inclusive)
+- Numeric loops: `for i in range(n)`, `for i in range(a, b, step)`, `for i in 1 to 10` (inclusive). `for ... in range(...)` counts without building a list, so huge ranges use no memory; `range()` used as a value is limited to 10 million items
 - `break`
 - `continue`
 - `return`
@@ -217,6 +217,8 @@ Current integration capabilities include:
 - Calling NOVA functions from C
 
 Each host call (`nova_host_eval_string`, `nova_host_eval_file`, `nova_host_call_func`) starts with a clean error state, so a script error in one frame does not block later calls. The last error message stays available in `eval->last_error_msg`.
+
+Call `nova_host_set_step_limit(&eval, n)` to cap how many statements one host call may run (`0` = unlimited, the default). A script that loops forever then stops with `Step limit exceeded (possible infinite loop)`, which `try`/`catch` cannot swallow, so a bad script cannot freeze the host. The CLI accepts the same limit: `nova --max-steps 1000000 script.nova`.
 
 The recursion guard defaults to 512 KB of C stack (half of the default 1 MB Windows thread stack). Hosts that run scripts on a bigger stack can raise it at compile time with `-DNOVA_MAX_STACK_BYTES=...`.
 

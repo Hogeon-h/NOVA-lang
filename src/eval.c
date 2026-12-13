@@ -48,6 +48,8 @@ static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
 #endif
 static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt);
 static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt);
+static NOVA_NOINLINE NovaExecResult exec_for_lazy_range(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt, const NovaExpr* call);
+static int call_has_named_args(const NovaExpr* call);
 
 /* --- OOP / Lambda / Error Helpers --- */
 
@@ -896,7 +898,7 @@ static void runtime_error(NovaEvaluator* eval, int line, const char* msg) {
     eval->had_error = 1;
     eval->caught_error = 1;
     set_last_error_msg(eval, msg);
-    if (eval->try_depth <= 0) { /* try 안에서 잡힐 오류는 화면에 안 찍는다 */
+    if (eval->try_depth <= 0 || eval->aborted) { /* try 안에서 잡힐 오류는 화면에 안 찍는다 (단계 한도는 못 잡으니 찍음) */
         fprintf(stderr, "[line %d] Runtime error: %s\n", line, msg);
     }
 }
@@ -1725,6 +1727,9 @@ static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
 #else
 #define NOVA_MAX_STACK_BYTES (512 * 1024)
 #endif
+#endif
+#ifndef NOVA_MAX_RANGE_ITEMS
+#define NOVA_MAX_RANGE_ITEMS 10000000L
 #endif
 #ifndef NOVA_MAX_CALL_DEPTH
 #define NOVA_MAX_CALL_DEPTH 1000
@@ -3201,6 +3206,15 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             return nova_val_none();
         }
 
+        /* 리스트로 만드는 range() 는 크기 제한 (안 그러면 range(10 ** 9) 한 줄로 메모리가 바닥난다).
+           for i in range(...) 는 리스트를 안 만들고 돌아서 이 제한이 없다 */
+        double count_d = step > 0 ? ((double)stop - (double)start) / (double)step
+                                  : ((double)start - (double)stop) / (double)(-step);
+        if (count_d > (double)NOVA_MAX_RANGE_ITEMS) {
+            runtime_error(eval, expr->line, "range() is too large to make a list (use it directly in a for loop)");
+            return nova_val_none();
+        }
+
         NovaList* list = nova_list_new(8);
         if (!list) {
             runtime_error(eval, expr->line, "Out of memory allocating range list");
@@ -3502,10 +3516,74 @@ static NovaExecResult exec_flow(NovaFlowKind flow, NovaValue v) {
     return r;
 }
 
+static int call_has_named_args(const NovaExpr* call) {
+    if (!call->as.call.arg_names) return 0;
+    for (int i = 0; i < call->as.call.arg_count; i++) {
+        if (call->as.call.arg_names[i]) return 1;
+    }
+    return 0;
+}
+
+/* for 변수 in range(a[, b[, c]]) 를 리스트 없이 실행 */
+static NOVA_NOINLINE NovaExecResult exec_for_lazy_range(NovaEvaluator* eval, NovaEnv* env,
+                                                         const NovaStmt* stmt, const NovaExpr* call) {
+    double a[3] = {0, 0, 1};
+    int argc = call->as.call.arg_count;
+    for (int i = 0; i < argc; i++) {
+        NovaValue v = eval_expr(eval, env, call->as.call.args[i]);
+        if (eval->had_error) {
+            nova_free_value(&v);
+            return exec_normal(nova_val_none());
+        }
+        if (v.kind != VAL_NUMBER || !isfinite(v.as.number_val)) {
+            nova_free_value(&v);
+            runtime_error(eval, stmt->line, "range() arguments must be finite numbers");
+            return exec_normal(nova_val_none());
+        }
+        a[i] = trunc(v.as.number_val);
+        nova_free_value(&v);
+    }
+    double start = argc == 1 ? 0 : a[0];
+    double stop = argc == 1 ? a[0] : a[1];
+    double step = argc == 3 ? a[2] : 1;
+    if (step == 0) {
+        runtime_error(eval, stmt->line, "range() step argument must not be zero");
+        return exec_normal(nova_val_none());
+    }
+
+    NovaExecResult final_res = exec_normal(nova_val_none());
+    NovaEnv* loop_var_env = resolve_target_env_for_name(
+        eval, env, stmt->as.for_stmt.var_start, stmt->as.for_stmt.var_length);
+    /* double 로 센다: 정수는 2^53 까지 정확하고, long 이 32 비트인 윈도우에서도 같게 돈다 */
+    for (double cur = start; step > 0 ? cur < stop : cur > stop; cur += step) {
+        if (eval->had_error) break;
+        NovaValue v = nova_val_number(cur);
+        env_set_local(loop_var_env, stmt->as.for_stmt.var_start, stmt->as.for_stmt.var_length, v);
+        nova_free_value(&v);
+        NovaExecResult r = exec_stmt(eval, env, stmt->as.for_stmt.body);
+        if (r.flow == FLOW_RETURN) {
+            final_res = r;
+            break;
+        }
+        nova_free_value(&r.value);
+        if (r.flow == FLOW_BREAK) break;
+    }
+    return final_res;
+}
+
 /* 재귀 경로에 자주 오는 문장(블록 · if · return · 식 · while)만 여기서 처리해서 C 스택 프레임을 작게 유지한다.
    나머지는 큰 exec_stmt_slow 로 (그 함수는 지역 변수가 많아 프레임이 1KB 넘음) */
 static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt) {
     if (!stmt || eval->had_error) {
+        return exec_normal(nova_val_none());
+    }
+    /* 무한 루프 방지: 반복문 몸체도 여기를 지나므로 문장 수로 센다 */
+    if (eval->max_steps > 0 && ++eval->steps > eval->max_steps) {
+        if (!eval->aborted) {
+            eval->aborted = 1;
+            runtime_error(eval, stmt->line, "Step limit exceeded (possible infinite loop)");
+        }
+        eval->had_error = 1;
         return exec_normal(nova_val_none());
     }
     switch (stmt->kind) {
@@ -3797,6 +3875,16 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
         }
 
         case STMT_FOR: {
+            /* for i in range(...): 리스트를 만들지 않고 숫자만 세며 돈다 (큰 range 도 메모리 안 씀) */
+            const NovaExpr* it = stmt->as.for_stmt.iterable;
+            if (it && it->kind == EXPR_CALL && it->as.call.callee &&
+                it->as.call.callee->kind == EXPR_VAR &&
+                it->as.call.callee->as.ident.length == 5 &&
+                strncmp(it->as.call.callee->as.ident.start, "range", 5) == 0 &&
+                it->as.call.arg_count >= 1 && it->as.call.arg_count <= 3 &&
+                !call_has_named_args(it)) {
+                return exec_for_lazy_range(eval, env, stmt, it);
+            }
             NovaValue iter_val = eval_expr(eval, env, stmt->as.for_stmt.iterable);
             if (eval->had_error) {
                 nova_free_value(&iter_val);
@@ -3978,6 +4066,12 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
             eval->try_depth++;
             NovaExecResult try_res = exec_stmt(eval, env, stmt->as.try_catch.try_block);
             eval->try_depth--;
+            if (eval->aborted) {
+                /* 단계 한도는 try 로 못 잡는다 (잡히면 루프가 계속 돌 수 있어서) */
+                nova_free_value(&try_res.value);
+                eval->had_error = 1;
+                return exec_normal(nova_val_none());
+            }
             if (eval->had_error || eval->caught_error) {
                 nova_free_value(&try_res.value);
                 const char* err_msg = eval->last_error_msg ? eval->last_error_msg : "Runtime error";
@@ -4032,6 +4126,9 @@ void nova_evaluator_init(NovaEvaluator* eval) {
     eval->try_depth = 0;
     eval->call_depth = 0;
     eval->stack_base = NULL;
+    eval->max_steps = 0;
+    eval->steps = 0;
+    eval->aborted = 0;
 }
 
 void nova_evaluator_free(NovaEvaluator* eval) {

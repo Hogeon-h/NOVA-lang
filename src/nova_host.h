@@ -32,4 +32,7 @@ int nova_host_call_func(NovaEvaluator* eval, const char* func_name,
 }
 #endif
 
+/* 호스트 호출 한 번에 실행할 수 있는 문장 수 (0 = 무제한). 무한 루프 방지 */
+void nova_host_set_step_limit(NovaEvaluator* eval, long long max_steps);
+
 #endif

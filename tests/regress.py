@@ -4,8 +4,8 @@ import subprocess, sys, os, tempfile
 BIN = sys.argv[1] if len(sys.argv) > 1 else './nova_asan'
 TMP = tempfile.mkdtemp(prefix='nova_regress_')
 T = []
-def t(name, code, expect, err=None):
-    T.append((name, code, expect, err))
+def t(name, code, expect, err=None, args=()):
+    T.append((name, code, expect, err, args))
 
 t("arith", 'print(1 + 2 * 3, 7 // 2, 7 % 3, 2 ^ 10, 7 / 2)', "7 3 1 1024 3.5")
 t("compound", 'x = 10\nx += 5\nx -= 3\nx *= 2\nx /= 4\nprint(x)\ny = 17\ny //= 5\nprint(y)\nz = 17\nz %= 5\nprint(z)', "6\n3\n2")
@@ -77,12 +77,20 @@ t("class_escape", 'make mk():\n    class Q:\n        make init(self, v):\n      
 
 t("multiline_call", 'make f(a, b, c=3):\n    return a + b + c\nx = f(1,\n      2,\n      c=10)\nprint(x)\nl = [\n    1,\n    2,  # c\n\n    3,\n]\nprint(l)\nif x > 1:\n    print(f(1,\n        1))\n    print("in")\ns = ("a" +\n  "b")\nprint(s)', "13\n[1, 2, 3]\n5\nin\nab")
 t("multiline_unclosed", 'x = (1 +\n', None, "Parse error")
+t("step_limit_loop", 'while True:\n    pass', None, "Step limit exceeded", ("--max-steps", "100000"))
+t("step_limit_try", 'while True:\n    try:\n        x = 1\n    catch:\n        pass', None, "Step limit exceeded", ("--max-steps", "100000"))
+t("step_limit_ok", 's = 0\nfor i in range(1000):\n    s += i\nprint(s)', "499500", None, ("--max-steps", "100000"))
+t("lazy_range_big", 'n = 0\nfor i in range(1000000000):\n    n += 1\n    if n == 3:\n        break\nprint(n)', "3")
+t("lazy_range_step", 'r = []\nfor i in range(10, 0, -3):\n    push(r, i)\nprint(r)\nfor i in range(2, 5):\n    print(i)', "[10, 7, 4, 1]\n2\n3\n4")
+t("lazy_range_return", 'make f():\n    for i in range(100):\n        if i == 7:\n            return i\nprint(f())', "7")
+t("range_list_cap", 'x = range(1000000000)', None, "too large")
+t("range_list_ok", 'print(range(3), len(range(0, 10, 2)))', "[0, 1, 2] 5")
 fails = 0
-for name, code, expect, err in T:
+for name, code, expect, err, args in T:
     p = os.path.join(TMP, f"{name}.nova")
     open(p, "w", newline="").write(code + ("" if code.endswith("\n") else "\n"))
     try:
-        r = subprocess.run([BIN, p], capture_output=True, text=True, timeout=10)
+        r = subprocess.run([BIN, *args, p], capture_output=True, text=True, timeout=10)
         out, se, rc = r.stdout.strip(), r.stderr, r.returncode
     except subprocess.TimeoutExpired:
         out, se, rc = "", "TIMEOUT", -9
