@@ -3,7 +3,13 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
+
+/* MSVC 에는 S_ISDIR 가 없다 */
+#if !defined(S_ISDIR) && defined(_S_IFMT) && defined(_S_IFDIR)
+#define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
+#endif
 
 #define NOVA_MAX_SOURCE_BYTES ((size_t)(64U * 1024U * 1024U))
 
@@ -97,12 +103,19 @@ static char* read_file_all(const char* path) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
-        fprintf(stderr, "Usage: %s <script.nova>\n", argv[0]);
+    /* nova [--max-steps N] <script.nova> */
+    long long max_steps = 0;
+    int ai = 1;
+    if (argc >= 3 && strcmp(argv[1], "--max-steps") == 0) {
+        max_steps = strtoll(argv[2], NULL, 10);
+        ai = 3;
+    }
+    if (argc <= ai) {
+        fprintf(stderr, "Usage: %s [--max-steps N] <script.nova>\n", argv[0]);
         return 1;
     }
 
-    char* source = read_file_all(argv[1]);
+    char* source = read_file_all(argv[ai]);
     if (!source) {
         return 1;
     }
@@ -114,6 +127,7 @@ int main(int argc, char** argv) {
     nova_host_set_userdata(&eval, &game_ctx);
     nova_host_register_fn(&eval, "spawn_enemy", native_spawn_enemy);
     nova_host_set_number(&eval, "dt", 0.016);
+    nova_host_set_step_limit(&eval, max_steps);
 
     int exit_code = 0;
 

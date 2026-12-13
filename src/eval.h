@@ -95,6 +95,9 @@ struct NovaEvaluator {
     int try_depth;  /* 지금 try 블록 안인지 (오류를 stderr 에 찍을지) */
     int call_depth; /* 함수 호출 깊이 (너무 깊은 재귀를 막는다) */
     const char* stack_base; /* 가장 바깥 호출 때의 C 스택 위치 (실제 스택 사용량 계산용) */
+    long long max_steps;    /* 호스트 호출 한 번에 실행할 수 있는 문장 수 (0 = 무제한). 무한 루프 방지 */
+    long long steps;        /* 이번 호스트 호출에서 실행한 문장 수 */
+    int aborted;            /* 단계 한도를 넘어 멈춤: try 로 잡을 수 없다 */
 };
 
 /* Evaluator lifecycle & execution */
