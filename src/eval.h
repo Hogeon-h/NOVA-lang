@@ -14,7 +14,8 @@ typedef enum {
     VAL_NATIVE_FUNC,
     VAL_CLASS,
     VAL_INSTANCE,
-    VAL_BOUND_METHOD
+    VAL_BOUND_METHOD,
+    VAL_DICT /* 맨 뒤에 추가: 앞의 번호는 호스트(GRIDLINE 등)가 쓰니 바꾸지 않는다 */
 } NovaValueKind;
 
 typedef struct NovaEnv NovaEnv;
@@ -24,6 +25,7 @@ typedef struct NovaList NovaList;
 typedef struct NovaClass NovaClass;
 typedef struct NovaInstance NovaInstance;
 typedef struct NovaBoundMethod NovaBoundMethod;
+typedef struct NovaDict NovaDict;
 
 typedef NovaValue (*NovaNativeFn)(NovaEvaluator* eval, int argc, const NovaValue* argv, void* user_data);
 
@@ -34,11 +36,23 @@ struct NovaList {
     int ref_count;
 };
 
+/* dict: 넣은 순서를 지키는 해시 테이블. 키는 문자열 · 숫자 · True/False · None */
+struct NovaDict {
+    NovaValue* keys;
+    NovaValue* values;
+    int count;
+    int capacity;
+    int* index;      /* 해시 칸 → 항목 번호 (-1 = 빈 칸), 크기 index_cap (2 의 거듭제곱) */
+    int index_cap;
+    int ref_count;
+};
+
 struct NovaClass {
     char* name;
     NovaEnv* closure;
     const NovaStmt* decl; /* STMT_CLASS_DEF */
     int ref_count;
+    NovaClass* base;      /* class B(A): 의 A (없으면 NULL) */
 };
 
 struct NovaInstance {
@@ -68,6 +82,7 @@ struct NovaValue {
         NovaClass* class_val;
         NovaInstance* instance_val;
         NovaBoundMethod* bound_method_val;
+        NovaDict* dict_val;
     } as;
 };
 
@@ -84,6 +99,8 @@ struct NovaEnv {
     NovaValue* values;
     int count;
     int capacity;
+    char** consts;   /* const 로 만든 이름 (다시 넣으면 오류) */
+    int const_count;
 };
 
 struct NovaEvaluator {
@@ -98,6 +115,10 @@ struct NovaEvaluator {
     long long max_steps;    /* 호스트 호출 한 번에 실행할 수 있는 문장 수 (0 = 무제한). 무한 루프 방지 */
     long long steps;        /* 이번 호스트 호출에서 실행한 문장 수 */
     int aborted;            /* 단계 한도를 넘어 멈춤: try 로 잡을 수 없다 */
+    int current_line;       /* 지금 실행 중인 줄 (네이티브 함수 오류 메시지용) */
+    unsigned long long rng_state; /* random() 상태. 같은 시드 → 같은 결과 (리플레이 · 멀티플레이) */
+    const char* import_dir; /* import 기준 폴더 (NULL 이면 import 끔) */
+    void* modules;          /* 불러온 import 파일 (중복 방지 · 해제용) */
 };
 
 /* Evaluator lifecycle & execution */
@@ -105,6 +126,10 @@ void nova_evaluator_init(NovaEvaluator* eval);
 void nova_evaluator_free(NovaEvaluator* eval);
 NovaValue nova_eval_program(NovaEvaluator* eval, const NovaProgram* program);
 NovaValue nova_call_value(NovaEvaluator* eval, NovaValue callee, int argc, const NovaValue* argv, int line);
+/* 네이티브 함수에서 NOVA 오류를 낸다 (try 로 잡을 수 있음) */
+void nova_raise(NovaEvaluator* eval, const char* msg);
+/* 표준 라이브러리 (stdlib.c): nova_evaluator_init 이 부른다 */
+void nova_stdlib_register(NovaEvaluator* eval);
 NovaValue nova_call_value_kw(NovaEvaluator* eval, NovaValue callee,
                              int argc, const NovaValue* argv,
                              const char* const* arg_names,

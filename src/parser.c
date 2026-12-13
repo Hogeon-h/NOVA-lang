@@ -167,7 +167,7 @@ static int next_grown_capacity(int current_cap, int initial_cap) {
 }
 
 static void list_expr_add_item(NovaParser* parser, NovaExpr* list_expr, NovaExpr* item) {
-    if (!list_expr || list_expr->kind != EXPR_LIST) {
+    if (!list_expr || (list_expr->kind != EXPR_LIST && list_expr->kind != EXPR_DICT)) {
         free_expr(item);
         return;
     }
@@ -407,11 +407,14 @@ static NovaExpr* parse_or(NovaParser* parser);
 static NovaExpr* parse_and(NovaParser* parser);
 static NovaExpr* parse_comparison(NovaParser* parser);
 static NovaExpr* parse_term(NovaParser* parser);
+static NovaExpr* parse_bitor(NovaParser* parser);
 static NovaExpr* parse_factor(NovaParser* parser);
 static NovaExpr* parse_unary(NovaParser* parser);
 static NovaExpr* parse_power(NovaParser* parser);
 static NovaExpr* parse_call(NovaParser* parser);
 static NovaExpr* parse_primary(NovaParser* parser);
+static NovaExpr* parse_tuple_rest(NovaParser* parser, NovaExpr* first);
+static NovaTokenType peek_next_type(NovaParser* parser);
 static NovaStmt* parse_indented_block(NovaParser* parser);
 
 static NovaExpr* parse_expr(NovaParser* parser) {
@@ -567,7 +570,7 @@ static NovaExpr* parse_and(NovaParser* parser) {
 }
 
 static NovaExpr* parse_comparison(NovaParser* parser) {
-    NovaExpr* first = parse_term(parser);
+    NovaExpr* first = parse_bitor(parser);
     if (!first) return NULL;
 
     NovaExpr** operands = NULL;
@@ -602,7 +605,7 @@ static NovaExpr* parse_comparison(NovaParser* parser) {
             break;
         }
 
-        NovaExpr* right = parse_term(parser);
+        NovaExpr* right = parse_bitor(parser);
         if (!right) {
             for (int i = 0; i < count; i++) free_expr(operands[i]);
             free(operands);
@@ -724,6 +727,38 @@ static NovaExpr* parse_comparison(NovaParser* parser) {
     return chain;
 }
 
+/* 비트 연산 (Python 순서: | < & < << >> < + -). ^ 는 NOVA 에서 거듭제곱이라 xor 는 xor() */
+static NovaExpr* parse_bin_level(NovaParser* parser, NovaExpr* (*next)(NovaParser*),
+                                 NovaTokenType a, NovaTokenType b) {
+    NovaExpr* expr = next(parser);
+    if (!expr) return NULL;
+    while (check(parser, a) || (b != TOK_ERROR && check(parser, b))) {
+        NovaTokenType op = parser->current.type;
+        int line = parser->current.line;
+        advance_tok(parser);
+        NovaExpr* right = next(parser);
+        if (!right) {
+            free_expr(expr);
+            return NULL;
+        }
+        NovaExpr* bin = new_expr(EXPR_BINARY, line);
+        if (!bin) {
+            parser->had_error = 1;
+            free_expr(expr);
+            free_expr(right);
+            return NULL;
+        }
+        bin->as.binary.op = op;
+        bin->as.binary.left = expr;
+        bin->as.binary.right = right;
+        expr = bin;
+    }
+    return expr;
+}
+static NovaExpr* parse_shift(NovaParser* parser) { return parse_bin_level(parser, parse_term, TOK_SHL, TOK_SHR); }
+static NovaExpr* parse_bitand(NovaParser* parser) { return parse_bin_level(parser, parse_shift, TOK_AMP, TOK_ERROR); }
+static NovaExpr* parse_bitor(NovaParser* parser) { return parse_bin_level(parser, parse_bitand, TOK_PIPE, TOK_ERROR); }
+
 static NovaExpr* parse_term(NovaParser* parser) {
     NovaExpr* expr = parse_factor(parser);
     if (!expr) return NULL;
@@ -780,7 +815,7 @@ static NovaExpr* parse_factor(NovaParser* parser) {
 }
 
 static NovaExpr* parse_unary(NovaParser* parser) {
-    if (check(parser, TOK_NOT) || check(parser, TOK_MINUS) || check(parser, TOK_PLUS)) {
+    if (check(parser, TOK_NOT) || check(parser, TOK_MINUS) || check(parser, TOK_PLUS) || check(parser, TOK_TILDE)) {
         NovaTokenType op = parser->current.type;
         int line = parser->current.line;
         advance_tok(parser);
@@ -893,8 +928,37 @@ static NovaExpr* parse_call(NovaParser* parser) {
             expr = call;
         } else if (match_tok(parser, TOK_LBRACKET)) {
             int line = parser->previous.line;
-            NovaExpr* idx_expr = parse_expr(parser);
+            NovaExpr* idx_expr = check(parser, TOK_COLON) ? NULL : parse_expr(parser);
+            if (!idx_expr && parser->had_error) {
+                free_expr(expr);
+                return NULL;
+            }
+            if (match_tok(parser, TOK_COLON)) {
+                /* 슬라이스 a[start:end:step] (각각 생략 가능) */
+                NovaExpr* end_e = (check(parser, TOK_RBRACKET) || check(parser, TOK_COLON)) ? NULL : parse_expr(parser);
+                NovaExpr* step_e = NULL;
+                if (!parser->had_error && match_tok(parser, TOK_COLON) && !check(parser, TOK_RBRACKET)) {
+                    step_e = parse_expr(parser);
+                }
+                if (!parser->had_error) consume(parser, TOK_RBRACKET, "Expected ']' after slice");
+                NovaExpr* sl = parser->had_error ? NULL : new_expr(EXPR_SLICE, line);
+                if (!sl) {
+                    parser->had_error = 1;
+                    free_expr(expr);
+                    free_expr(idx_expr);
+                    free_expr(end_e);
+                    free_expr(step_e);
+                    return NULL;
+                }
+                sl->as.slice.target = expr;
+                sl->as.slice.start = idx_expr;
+                sl->as.slice.end = end_e;
+                sl->as.slice.step = step_e;
+                expr = sl;
+                continue;
+            }
             if (!idx_expr) {
+                error_at(parser, &parser->current, "Expected index");
                 free_expr(expr);
                 return NULL;
             }
@@ -944,6 +1008,208 @@ static NovaExpr* parse_call(NovaParser* parser) {
     return expr;
 }
 
+/* f"..." 안의 {식} 하나를 따로 파싱 (괄호로 감싸서 공백 · 줄바꿈 무시) */
+static NovaExpr* parse_sub_expr(NovaParser* parent, const char* text, int len, int line) {
+    char* buf = (char*)malloc((size_t)len + 3);
+    if (!buf) {
+        parent->had_error = 1;
+        return NULL;
+    }
+    buf[0] = '(';
+    memcpy(buf + 1, text, (size_t)len);
+    buf[len + 1] = ')';
+    buf[len + 2] = '\0';
+    NovaLexer lx;
+    nova_lexer_init(&lx, buf);
+    lx.line = line;
+    NovaParser sub;
+    nova_parser_init(&sub, &lx);
+    NovaExpr* e = sub.had_error ? NULL : parse_expr(&sub);
+    if (e && !sub.had_error && sub.current.type != TOK_EOF && sub.current.type != TOK_NEWLINE) {
+        error_at(&sub, &sub.current, "Unexpected text in f-string expression");
+    }
+    if (sub.had_error) {
+        free_expr(e);
+        e = NULL;
+        parent->had_error = 1;
+    }
+    /* 식 안의 이름 · 문자열은 전부 복사해 두었으므로 buf 는 지워도 된다 */
+    free(buf);
+    return e;
+}
+
+static int fstring_push(NovaExpr* f, NovaExpr* part, char* spec) {
+    NovaExpr** p = (NovaExpr**)realloc(f->as.fstring.parts, sizeof(NovaExpr*) * (size_t)(f->as.fstring.count + 1));
+    if (!p) return 0;
+    f->as.fstring.parts = p;
+    char** sp = (char**)realloc(f->as.fstring.specs, sizeof(char*) * (size_t)(f->as.fstring.count + 1));
+    if (!sp) return 0;
+    f->as.fstring.specs = sp;
+    f->as.fstring.parts[f->as.fstring.count] = part;
+    f->as.fstring.specs[f->as.fstring.count] = spec;
+    f->as.fstring.count++;
+    return 1;
+}
+
+static NovaExpr* make_raw_string(const char* s, int len, int line) {
+    NovaExpr* e = new_expr(EXPR_LITERAL_STRING, line);
+    if (!e) return NULL;
+    e->as.string_val.start = dup_token_str(s, len);
+    e->as.string_val.length = len;
+    if (!e->as.string_val.start) {
+        free(e);
+        return NULL;
+    }
+    return e;
+}
+
+/* f"P{p} {gap:.1f}초" → 글자 · 식 조각들. {{ }} 는 중괄호 글자 */
+static NovaExpr* parse_fstring(NovaParser* parser, NovaToken tok) {
+    const char* t = tok.start + 1; /* f 다음 */
+    int n = tok.length - 1;
+    int q = (n >= 6 && t[1] == t[0] && t[2] == t[0]) ? 3 : 1;
+    const char* body = t + q;
+    int blen = n - 2 * q;
+    NovaExpr* f = new_expr(EXPR_FSTRING, tok.line);
+    if (!f || blen < 0) {
+        parser->had_error = 1;
+        free(f);
+        return NULL;
+    }
+    f->as.fstring.parts = NULL;
+    f->as.fstring.specs = NULL;
+    f->as.fstring.count = 0;
+
+    char* lit = (char*)malloc((size_t)blen + 1);
+    int litn = 0;
+    int ok = lit != NULL;
+    for (int i = 0; ok && i < blen;) {
+        char c = body[i];
+        if (c == '\\' && i + 1 < blen) { /* 이스케이프는 그대로 (실행할 때 풀림) */
+            lit[litn++] = body[i++];
+            lit[litn++] = body[i++];
+            continue;
+        }
+        if (c == '{' && i + 1 < blen && body[i + 1] == '{') {
+            lit[litn++] = '{';
+            i += 2;
+            continue;
+        }
+        if (c == '}' && i + 1 < blen && body[i + 1] == '}') {
+            lit[litn++] = '}';
+            i += 2;
+            continue;
+        }
+        if (c == '}') {
+            error_at(parser, &tok, "Single '}' in f-string (use '}}')");
+            ok = 0;
+            break;
+        }
+        if (c != '{') {
+            lit[litn++] = c;
+            i++;
+            continue;
+        }
+        /* {식[:형식]} 끝 찾기 (괄호 · 문자열 안의 } : 는 건너뜀) */
+        int j = i + 1, depth = 0, colon = -1;
+        char inq = 0;
+        for (; j < blen; j++) {
+            char d = body[j];
+            if (inq) {
+                if (d == '\\') j++;
+                else if (d == inq) inq = 0;
+                continue;
+            }
+            if (d == '"' || d == '\'') inq = d;
+            else if (d == '(' || d == '[' || d == '{') depth++;
+            else if (d == ')' || d == ']') depth--;
+            else if (d == '}') {
+                if (depth == 0) break;
+                depth--;
+            } else if (d == ':' && depth == 0 && colon < 0) colon = j;
+        }
+        if (j >= blen) {
+            error_at(parser, &tok, "Unclosed '{' in f-string");
+            ok = 0;
+            break;
+        }
+        if (litn > 0) {
+            NovaExpr* le = make_raw_string(lit, litn, tok.line);
+            if (!le || !fstring_push(f, le, NULL)) {
+                free_expr(le);
+                ok = 0;
+                break;
+            }
+            litn = 0;
+        }
+        int eend = colon >= 0 ? colon : j;
+        NovaExpr* e = parse_sub_expr(parser, body + i + 1, eend - (i + 1), tok.line);
+        char* spec = colon >= 0 ? dup_token_str(body + colon + 1, j - colon - 1) : NULL;
+        if (!e || !fstring_push(f, e, spec)) {
+            free_expr(e);
+            free(spec);
+            ok = 0;
+            break;
+        }
+        i = j + 1;
+    }
+    if (ok && litn > 0) {
+        NovaExpr* le = make_raw_string(lit, litn, tok.line);
+        if (!le || !fstring_push(f, le, NULL)) {
+            free_expr(le);
+            ok = 0;
+        }
+    }
+    free(lit);
+    if (!ok) {
+        parser->had_error = 1;
+        free_expr(f);
+        return NULL;
+    }
+    return f;
+}
+
+static NovaExpr* parse_listcomp_rest(NovaParser* parser, NovaExpr* elem, int line) {
+    NovaExpr* lc = new_expr(EXPR_LISTCOMP, line);
+    if (!lc) {
+        parser->had_error = 1;
+        free_expr(elem);
+        return NULL;
+    }
+    memset(&lc->as.listcomp, 0, sizeof lc->as.listcomp);
+    lc->as.listcomp.elem = elem;
+    advance_tok(parser); /* for */
+    do {
+        consume(parser, TOK_IDENT, "Expected variable name after 'for'");
+        if (parser->had_error) break;
+        int n = lc->as.listcomp.var_count;
+        const char** v = (const char**)realloc((void*)lc->as.listcomp.vars, sizeof(char*) * (size_t)(n + 1));
+        if (!v) {
+            parser->had_error = 1;
+            break;
+        }
+        lc->as.listcomp.vars = v;
+        int* l = (int*)realloc(lc->as.listcomp.var_lens, sizeof(int) * (size_t)(n + 1));
+        if (!l) {
+            parser->had_error = 1;
+            break;
+        }
+        lc->as.listcomp.var_lens = l;
+        lc->as.listcomp.vars[n] = dup_token_str(parser->previous.start, parser->previous.length);
+        lc->as.listcomp.var_lens[n] = parser->previous.length;
+        lc->as.listcomp.var_count = n + 1;
+    } while (match_tok(parser, TOK_COMMA));
+    if (!parser->had_error) consume(parser, TOK_IN, "Expected 'in' in list comprehension");
+    if (!parser->had_error) lc->as.listcomp.iter = parse_or(parser);
+    if (!parser->had_error && match_tok(parser, TOK_IF)) lc->as.listcomp.cond = parse_or(parser);
+    if (!parser->had_error) consume(parser, TOK_RBRACKET, "Expected ']' after list comprehension");
+    if (parser->had_error) {
+        free_expr(lc);
+        return NULL;
+    }
+    return lc;
+}
+
 static NovaExpr* parse_primary(NovaParser* parser) {
     NovaToken tok = parser->current;
 
@@ -957,14 +1223,20 @@ static NovaExpr* parse_primary(NovaParser* parser) {
         return expr;
     }
 
+    if (match_tok(parser, TOK_FSTRING)) {
+        return parse_fstring(parser, tok);
+    }
+
     if (match_tok(parser, TOK_STRING)) {
         NovaExpr* expr = new_expr(EXPR_LITERAL_STRING, tok.line);
         if (!expr) {
             parser->had_error = 1;
             return NULL;
         }
-        int len = tok.length >= 2 ? tok.length - 2 : 0;
-        const char* raw = tok.length >= 2 ? (tok.start + 1) : tok.start;
+        /* "..." · '...' · """...""" */
+        int q = (tok.length >= 6 && tok.start[1] == tok.start[0] && tok.start[2] == tok.start[0]) ? 3 : 1;
+        int len = tok.length >= 2 * q ? tok.length - 2 * q : 0;
+        const char* raw = tok.length >= 2 * q ? (tok.start + q) : tok.start;
         expr->as.string_val.start = dup_token_str(raw, len);
         expr->as.string_val.length = len;
         if (!expr->as.string_val.start) {
@@ -1004,6 +1276,25 @@ static NovaExpr* parse_primary(NovaParser* parser) {
         return expr;
     }
 
+    if (token_is_ident_named(&parser->current, "super") && parser->cur_class && parser->cur_self &&
+        peek_next_type(parser) == TOK_LPAREN) {
+        /* super() → 지금 클래스의 부모에서 메서드를 찾는다 (self 에 묶어서) */
+        int line = parser->current.line;
+        advance_tok(parser);
+        advance_tok(parser); /* ( */
+        consume(parser, TOK_RPAREN, "super() takes no arguments");
+        if (parser->had_error) return NULL;
+        NovaExpr* e = new_expr(EXPR_SUPER, line);
+        if (!e) {
+            parser->had_error = 1;
+            return NULL;
+        }
+        e->as.super_ref.class_name = dup_token_str(parser->cur_class, parser->cur_class_len);
+        e->as.super_ref.class_len = parser->cur_class_len;
+        e->as.super_ref.self_name = dup_token_str(parser->cur_self, parser->cur_self_len);
+        e->as.super_ref.self_len = parser->cur_self_len;
+        return e;
+    }
     if (match_tok(parser, TOK_IDENT)) {
         NovaExpr* expr = new_expr(EXPR_VAR, tok.line);
         if (!expr) {
@@ -1018,6 +1309,40 @@ static NovaExpr* parse_primary(NovaParser* parser) {
             return NULL;
         }
         return expr;
+    }
+
+    if (match_tok(parser, TOK_LBRACE)) {
+        /* dict: {키: 값, ...} (마지막 쉼표 · 여러 줄 가능) */
+        int line = parser->previous.line;
+        NovaExpr* d = new_list_expr(line);
+        if (!d) {
+            parser->had_error = 1;
+            return NULL;
+        }
+        d->kind = EXPR_DICT;
+        while (!check(parser, TOK_RBRACE) && !parser->had_error) {
+            NovaExpr* k = parse_expr(parser);
+            if (!k || parser->had_error) {
+                free_expr(k);
+                break;
+            }
+            list_expr_add_item(parser, d, k);
+            consume(parser, TOK_COLON, "Expected ':' after dict key");
+            if (parser->had_error) break;
+            NovaExpr* v = parse_expr(parser);
+            if (!v || parser->had_error) {
+                free_expr(v);
+                break;
+            }
+            list_expr_add_item(parser, d, v);
+            if (!match_tok(parser, TOK_COMMA)) break;
+        }
+        if (!parser->had_error) consume(parser, TOK_RBRACE, "Expected '}' after dict");
+        if (parser->had_error) {
+            free_expr(d);
+            return NULL;
+        }
+        return d;
     }
 
     if (match_tok(parser, TOK_LBRACKET)) {
@@ -1037,6 +1362,11 @@ static NovaExpr* parse_primary(NovaParser* parser) {
                     free_expr(elem);
                     free_expr(list_expr);
                     return NULL;
+                }
+                if (list_expr->as.list_literal.count == 0 && check(parser, TOK_FOR)) {
+                    /* [식 for 변수(, 변수) in 목록 if 조건] */
+                    free_expr(list_expr);
+                    return parse_listcomp_rest(parser, elem, line);
                 }
                 list_expr_add_item(parser, list_expr, elem);
                 if (parser->had_error) {
@@ -1195,6 +1525,18 @@ static NovaStmt* parse_for_stmt(NovaParser* parser) {
     consume(parser, TOK_IDENT, "Expected loop variable name after 'for'");
     if (parser->had_error) return NULL;
     NovaToken var_tok = parser->previous;
+    /* for a, b in ...: 나머지 변수 */
+    NovaToken more[16];
+    int nmore = 0;
+    while (match_tok(parser, TOK_COMMA)) {
+        consume(parser, TOK_IDENT, "Expected loop variable name after ','");
+        if (parser->had_error) return NULL;
+        if (nmore >= 16) {
+            error_at(parser, &parser->previous, "Too many loop variables");
+            return NULL;
+        }
+        more[nmore++] = parser->previous;
+    }
 
     consume(parser, TOK_IN, "Expected 'in' after loop variable");
     if (parser->had_error) return NULL;
@@ -1205,7 +1547,7 @@ static NovaStmt* parse_for_stmt(NovaParser* parser) {
         return NULL;
     }
 
-    int is_to_range = match_tok(parser, TOK_TO);
+    int is_to_range = nmore == 0 && match_tok(parser, TOK_TO);
     NovaExpr* range_end = NULL;
     if (is_to_range) {
         range_end = parse_expr(parser);
@@ -1257,6 +1599,23 @@ static NovaStmt* parse_for_stmt(NovaParser* parser) {
         stmt->as.for_stmt.var_length = var_tok.length;
         stmt->as.for_stmt.iterable = start_or_iter;
         stmt->as.for_stmt.body = body;
+        stmt->as.for_stmt.more_vars = NULL;
+        stmt->as.for_stmt.more_lens = NULL;
+        stmt->as.for_stmt.more_count = 0;
+        if (nmore > 0) {
+            stmt->as.for_stmt.more_vars = (const char**)calloc((size_t)nmore, sizeof(char*));
+            stmt->as.for_stmt.more_lens = (int*)calloc((size_t)nmore, sizeof(int));
+            if (!stmt->as.for_stmt.more_vars || !stmt->as.for_stmt.more_lens) {
+                parser->had_error = 1;
+                nova_free_stmt(stmt);
+                return NULL;
+            }
+            stmt->as.for_stmt.more_count = nmore;
+            for (int i = 0; i < nmore; i++) {
+                stmt->as.for_stmt.more_vars[i] = dup_token_str(more[i].start, more[i].length);
+                stmt->as.for_stmt.more_lens[i] = more[i].length;
+            }
+        }
         if (!stmt->as.for_stmt.var_start) {
             parser->had_error = 1;
             nova_free_stmt(stmt);
@@ -1321,7 +1680,21 @@ static NovaStmt* parse_make_func(NovaParser* parser) {
         nova_free_stmt(stmt);
         return NULL;
     }
+    /* 메서드면 몸통 안의 super() 가 쓸 self 이름 (안쪽 함수에는 안 넘김) */
+    int is_method = parser->next_is_method;
+    parser->next_is_method = 0;
+    const char* saved_self = parser->cur_self;
+    int saved_self_len = parser->cur_self_len;
+    if (is_method && stmt->as.func_def.param_count > 0) {
+        parser->cur_self = stmt->as.func_def.params[0];
+        parser->cur_self_len = stmt->as.func_def.param_lengths[0];
+    } else if (!is_method) {
+        parser->cur_self = NULL;
+        parser->cur_self_len = 0;
+    }
     stmt->as.func_def.body = parse_indented_block(parser);
+    parser->cur_self = saved_self;
+    parser->cur_self_len = saved_self_len;
     if (!stmt->as.func_def.body || parser->had_error) {
         nova_free_stmt(stmt);
         return NULL;
@@ -1348,6 +1721,15 @@ static NovaStmt* parse_class_stmt(NovaParser* parser) {
         return NULL;
     }
 
+    if (match_tok(parser, TOK_LPAREN)) {
+        /* class B(A): 상속 */
+        stmt->as.class_def.base = parse_expr(parser);
+        if (!parser->had_error) consume(parser, TOK_RPAREN, "Expected ')' after base class");
+        if (parser->had_error) {
+            nova_free_stmt(stmt);
+            return NULL;
+        }
+    }
     consume(parser, TOK_COLON, "Expected ':' after class name");
     if (parser->had_error) {
         nova_free_stmt(stmt);
@@ -1371,8 +1753,22 @@ static NovaStmt* parse_class_stmt(NovaParser* parser) {
         if (match_tok(parser, TOK_NEWLINE)) {
             continue;
         }
+        if (match_tok(parser, TOK_PASS)) { /* 빈 클래스: class Mid(Base): pass */
+            continue;
+        }
+        if (check(parser, TOK_STRING)) { /* 클래스 설명 문자열 */
+            advance_tok(parser);
+            continue;
+        }
         if (match_tok(parser, TOK_MAKE)) {
+            const char* saved_cls = parser->cur_class;
+            int saved_len = parser->cur_class_len;
+            parser->cur_class = stmt->as.class_def.name_start;
+            parser->cur_class_len = stmt->as.class_def.name_length;
+            parser->next_is_method = 1;
             NovaStmt* method = parse_make_func(parser);
+            parser->cur_class = saved_cls;
+            parser->cur_class_len = saved_len;
             if (!method || parser->had_error) {
                 nova_free_stmt(method);
                 nova_free_stmt(stmt);
@@ -1493,6 +1889,10 @@ static NovaStmt* parse_return_stmt(NovaParser* parser) {
     }
     if (!check(parser, TOK_NEWLINE) && !check(parser, TOK_EOF) && !check(parser, TOK_DEDENT)) {
         stmt->as.return_value = parse_expr(parser);
+        /* return a, b → 리스트 (받는 쪽에서 x, y = f() 로 푼다) */
+        if (stmt->as.return_value && !parser->had_error) {
+            stmt->as.return_value = parse_tuple_rest(parser, stmt->as.return_value);
+        }
         if (!stmt->as.return_value || parser->had_error) {
             nova_free_stmt(stmt);
             return NULL;
@@ -1543,15 +1943,86 @@ static NovaStmt* parse_pass_stmt(NovaParser* parser) {
     return stmt;
 }
 
+/* a, b 처럼 쉼표로 이어진 식들 → 리스트 식 (first 는 이미 파싱한 첫 식) */
+static NovaExpr* parse_tuple_rest(NovaParser* parser, NovaExpr* first) {
+    if (!check(parser, TOK_COMMA)) return first;
+    NovaExpr* list = new_list_expr(first->line);
+    if (!list) {
+        parser->had_error = 1;
+        free_expr(first);
+        return NULL;
+    }
+    list_expr_add_item(parser, list, first);
+    while (match_tok(parser, TOK_COMMA)) {
+        if (check(parser, TOK_NEWLINE) || check(parser, TOK_EOF)) break; /* a, b, */
+        NovaExpr* e = parse_expr(parser);
+        if (!e || parser->had_error) {
+            free_expr(e);
+            free_expr(list);
+            return NULL;
+        }
+        list_expr_add_item(parser, list, e);
+    }
+    return list;
+}
+
 static NovaStmt* parse_simple_or_assign(NovaParser* parser) {
     int line = parser->current.line;
     NovaExpr* expr = parse_expr(parser);
     if (!expr) return NULL;
 
+    /* a, b = 1, 2  ·  a, b = b, a  ·  x, y = pair */
+    if (expr->kind == EXPR_VAR && check(parser, TOK_COMMA)) {
+        NovaExpr* targets[32];
+        int nt = 0;
+        targets[nt++] = expr;
+        while (match_tok(parser, TOK_COMMA)) {
+            NovaExpr* t = parse_expr(parser);
+            if (!t || parser->had_error || t->kind != EXPR_VAR || nt >= 32) {
+                if (t && !parser->had_error) error_at(parser, &parser->previous, "Can only unpack into plain variable names");
+                free_expr(t);
+                for (int i = 0; i < nt; i++) free_expr(targets[i]);
+                parser->had_error = 1;
+                return NULL;
+            }
+            targets[nt++] = t;
+        }
+        consume(parser, TOK_ASSIGN, "Expected '=' after variable list");
+        NovaExpr* value = parser->had_error ? NULL : parse_expr(parser);
+        if (value && !parser->had_error) value = parse_tuple_rest(parser, value);
+        NovaStmt* st = (value && !parser->had_error) ? new_stmt(STMT_MULTI_ASSIGN, line) : NULL;
+        if (!st) {
+            parser->had_error = 1;
+            free_expr(value);
+            for (int i = 0; i < nt; i++) free_expr(targets[i]);
+            return NULL;
+        }
+        st->as.multi_assign.names = (const char**)calloc((size_t)nt, sizeof(char*));
+        st->as.multi_assign.lens = (int*)calloc((size_t)nt, sizeof(int));
+        st->as.multi_assign.count = nt;
+        st->as.multi_assign.value = value;
+        for (int i = 0; i < nt; i++) {
+            if (st->as.multi_assign.names) {
+                st->as.multi_assign.names[i] = targets[i]->as.ident.start;
+                st->as.multi_assign.lens[i] = targets[i]->as.ident.length;
+                targets[i]->as.ident.start = NULL;
+            }
+            free_expr(targets[i]);
+        }
+        if (!st->as.multi_assign.names || !st->as.multi_assign.lens) {
+            parser->had_error = 1;
+            nova_free_stmt(st);
+            return NULL;
+        }
+        if (check(parser, TOK_NEWLINE)) advance_tok(parser);
+        return st;
+    }
+
     if (expr->kind == EXPR_VAR && is_assign_op(parser->current.type)) {
         NovaTokenType op = parser->current.type;
         advance_tok(parser);
         NovaExpr* value = parse_expr(parser);
+        if (value && !parser->had_error && op == TOK_ASSIGN) value = parse_tuple_rest(parser, value);
         if (!value || parser->had_error) {
             free_expr(expr);
             free_expr(value);
@@ -1653,6 +2124,213 @@ static NovaStmt* parse_simple_or_assign(NovaParser* parser) {
     return stmt;
 }
 
+/* 다음 토큰 미리 보기 (렉서 상태를 복사해서) */
+static NovaTokenType peek_next_type(NovaParser* parser) {
+    NovaLexer copy = *parser->lexer;
+    return nova_lexer_next(&copy).type;
+}
+
+/* const NAME = 값 */
+static NovaStmt* parse_const_stmt(NovaParser* parser) {
+    int line = parser->current.line;
+    advance_tok(parser); /* const */
+    consume(parser, TOK_IDENT, "Expected name after 'const'");
+    if (parser->had_error) return NULL;
+    NovaToken name = parser->previous;
+    consume(parser, TOK_ASSIGN, "Expected '=' after const name");
+    NovaExpr* value = parser->had_error ? NULL : parse_expr(parser);
+    if (value && !parser->had_error) value = parse_tuple_rest(parser, value);
+    NovaStmt* st = (value && !parser->had_error) ? new_stmt(STMT_ASSIGN, line) : NULL;
+    if (!st) {
+        parser->had_error = 1;
+        free_expr(value);
+        return NULL;
+    }
+    st->as.assign.name_start = dup_token_str(name.start, name.length);
+    st->as.assign.name_length = name.length;
+    st->as.assign.op = TOK_ASSIGN;
+    st->as.assign.value = value;
+    st->as.assign.is_const = 1;
+    if (check(parser, TOK_NEWLINE)) advance_tok(parser);
+    return st;
+}
+
+/* enum Tyre:
+       SOFT
+       MEDIUM = 5     → Tyre.SOFT == 0, Tyre.MEDIUM == 5, 다음은 6 */
+static NovaStmt* parse_enum_stmt(NovaParser* parser) {
+    int line = parser->current.line;
+    advance_tok(parser); /* enum */
+    consume(parser, TOK_IDENT, "Expected enum name");
+    if (parser->had_error) return NULL;
+    NovaToken name = parser->previous;
+    consume(parser, TOK_COLON, "Expected ':' after enum name");
+    if (parser->had_error) return NULL;
+    while (match_tok(parser, TOK_NEWLINE)) {}
+    consume(parser, TOK_INDENT, "Expected indented enum members");
+    if (parser->had_error) return NULL;
+    NovaStmt* st = new_stmt(STMT_ENUM, line);
+    if (!st) {
+        parser->had_error = 1;
+        return NULL;
+    }
+    st->as.enum_def.name = dup_token_str(name.start, name.length);
+    st->as.enum_def.name_len = name.length;
+    while (!parser->had_error && !check(parser, TOK_DEDENT) && !check(parser, TOK_EOF)) {
+        if (match_tok(parser, TOK_NEWLINE)) continue;
+        consume(parser, TOK_IDENT, "Expected enum member name");
+        if (parser->had_error) break;
+        NovaToken m = parser->previous;
+        NovaExpr* v = NULL;
+        if (match_tok(parser, TOK_ASSIGN)) {
+            v = parse_expr(parser);
+            if (!v || parser->had_error) {
+                free_expr(v);
+                break;
+            }
+        }
+        int n = st->as.enum_def.count;
+        const char** mm = (const char**)realloc((void*)st->as.enum_def.members, sizeof(char*) * (size_t)(n + 1));
+        int* ml = mm ? (int*)realloc(st->as.enum_def.member_lens, sizeof(int) * (size_t)(n + 1)) : NULL;
+        if (mm) st->as.enum_def.members = mm;
+        if (ml) st->as.enum_def.member_lens = ml;
+        NovaExpr** mv = ml ? (NovaExpr**)realloc(st->as.enum_def.values, sizeof(NovaExpr*) * (size_t)(n + 1)) : NULL;
+        if (!mv) {
+            free_expr(v);
+            parser->had_error = 1;
+            break;
+        }
+        st->as.enum_def.values = mv;
+        st->as.enum_def.members[n] = dup_token_str(m.start, m.length);
+        st->as.enum_def.member_lens[n] = m.length;
+        st->as.enum_def.values[n] = v;
+        st->as.enum_def.count = n + 1;
+        if (!check(parser, TOK_DEDENT) && !check(parser, TOK_EOF)) {
+            if (!match_tok(parser, TOK_COMMA)) consume(parser, TOK_NEWLINE, "Expected new line after enum member");
+        }
+    }
+    if (!parser->had_error) match_tok(parser, TOK_DEDENT);
+    if (parser->had_error) {
+        nova_free_stmt(st);
+        return NULL;
+    }
+    return st;
+}
+
+/* import "파일.nova" : 그 파일을 한 번만 실행해서 함수 · 값을 쓰게 한다 */
+static NovaStmt* parse_import_stmt(NovaParser* parser) {
+    int line = parser->current.line;
+    advance_tok(parser); /* import */
+    consume(parser, TOK_STRING, "Expected a file name string after 'import'");
+    if (parser->had_error) return NULL;
+    NovaToken t = parser->previous;
+    NovaStmt* st = new_stmt(STMT_IMPORT, line);
+    if (!st) {
+        parser->had_error = 1;
+        return NULL;
+    }
+    st->as.import_stmt.path = dup_token_str(t.start + 1, t.length - 2);
+    st->as.import_stmt.path_len = t.length - 2;
+    if (check(parser, TOK_NEWLINE)) advance_tok(parser);
+    return st;
+}
+
+/* throw 값 */
+static NovaStmt* parse_throw_stmt(NovaParser* parser, int is_assert) {
+    int line = parser->current.line;
+    advance_tok(parser);
+    NovaStmt* st = new_stmt(is_assert ? STMT_ASSERT : STMT_THROW, line);
+    if (!st) {
+        parser->had_error = 1;
+        return NULL;
+    }
+    st->as.throw_stmt.value = parse_expr(parser);
+    if (!parser->had_error && is_assert && match_tok(parser, TOK_COMMA)) {
+        st->as.throw_stmt.message = parse_expr(parser);
+    }
+    if (parser->had_error || !st->as.throw_stmt.value) {
+        nova_free_stmt(st);
+        parser->had_error = 1;
+        return NULL;
+    }
+    if (check(parser, TOK_NEWLINE)) advance_tok(parser);
+    return st;
+}
+
+/* match 값:
+       case 1 | 2:      (| 또는 , 로 여러 값)
+       case Tyre.SOFT:
+       case _:          (나머지 전부) */
+static NovaStmt* parse_match_stmt(NovaParser* parser) {
+    int line = parser->current.line;
+    advance_tok(parser); /* match */
+    NovaStmt* st = new_stmt(STMT_MATCH, line);
+    if (!st) {
+        parser->had_error = 1;
+        return NULL;
+    }
+    st->as.match_stmt.subject = parse_expr(parser);
+    if (!parser->had_error) consume(parser, TOK_COLON, "Expected ':' after match value");
+    while (!parser->had_error && match_tok(parser, TOK_NEWLINE)) {}
+    if (!parser->had_error) consume(parser, TOK_INDENT, "Expected indented 'case' lines");
+    while (!parser->had_error && !check(parser, TOK_DEDENT) && !check(parser, TOK_EOF)) {
+        if (match_tok(parser, TOK_NEWLINE)) continue;
+        if (!token_is_ident_named(&parser->current, "case")) {
+            error_at(parser, &parser->current, "Expected 'case' inside match");
+            break;
+        }
+        advance_tok(parser);
+        NovaExpr** pats = NULL;
+        int np = 0;
+        int wildcard = token_is_ident_named(&parser->current, "_") && peek_next_type(parser) == TOK_COLON;
+        if (wildcard) {
+            advance_tok(parser);
+        } else {
+            do {
+                NovaExpr* pe = parse_bitand(parser); /* | 는 패턴 구분이라 그 아래 단계로 */
+                if (!pe || parser->had_error) {
+                    free_expr(pe);
+                    break;
+                }
+                NovaExpr** np2 = (NovaExpr**)realloc(pats, sizeof(NovaExpr*) * (size_t)(np + 1));
+                if (!np2) {
+                    free_expr(pe);
+                    parser->had_error = 1;
+                    break;
+                }
+                pats = np2;
+                pats[np++] = pe;
+            } while (match_tok(parser, TOK_PIPE) || match_tok(parser, TOK_COMMA));
+        }
+        if (!parser->had_error) consume(parser, TOK_COLON, "Expected ':' after case pattern");
+        NovaStmt* body = parser->had_error ? NULL : parse_indented_block(parser);
+        int n = st->as.match_stmt.case_count;
+        NovaExpr*** pp = body ? (NovaExpr***)realloc(st->as.match_stmt.patterns, sizeof(NovaExpr**) * (size_t)(n + 1)) : NULL;
+        if (pp) st->as.match_stmt.patterns = pp;
+        int* pc = pp ? (int*)realloc(st->as.match_stmt.pattern_counts, sizeof(int) * (size_t)(n + 1)) : NULL;
+        if (pc) st->as.match_stmt.pattern_counts = pc;
+        NovaStmt** bb = pc ? (NovaStmt**)realloc(st->as.match_stmt.bodies, sizeof(NovaStmt*) * (size_t)(n + 1)) : NULL;
+        if (!bb) {
+            for (int i = 0; i < np; i++) free_expr(pats[i]);
+            free(pats);
+            nova_free_stmt(body);
+            parser->had_error = 1;
+            break;
+        }
+        st->as.match_stmt.bodies = bb;
+        st->as.match_stmt.patterns[n] = pats;
+        st->as.match_stmt.pattern_counts[n] = np;
+        st->as.match_stmt.bodies[n] = body;
+        st->as.match_stmt.case_count = n + 1;
+    }
+    if (!parser->had_error) match_tok(parser, TOK_DEDENT);
+    if (parser->had_error) {
+        nova_free_stmt(st);
+        return NULL;
+    }
+    return st;
+}
+
 static NovaStmt* parse_statement(NovaParser* parser) {
     if (match_tok(parser, TOK_MAKE)) {
         return parse_make_func(parser);
@@ -1666,6 +2344,26 @@ static NovaStmt* parse_statement(NovaParser* parser) {
     if (token_is_ident_named(&parser->current, "global")) {
         advance_tok(parser);
         return parse_global_stmt(parser);
+    }
+    if (token_is_ident_named(&parser->current, "const") && peek_next_type(parser) == TOK_IDENT) {
+        return parse_const_stmt(parser);
+    }
+    if (token_is_ident_named(&parser->current, "enum") && peek_next_type(parser) == TOK_IDENT) {
+        return parse_enum_stmt(parser);
+    }
+    if (token_is_ident_named(&parser->current, "import") && peek_next_type(parser) == TOK_STRING) {
+        return parse_import_stmt(parser);
+    }
+    if (token_is_ident_named(&parser->current, "throw") && peek_next_type(parser) != TOK_ASSIGN &&
+        peek_next_type(parser) != TOK_LPAREN) {
+        return parse_throw_stmt(parser, 0);
+    }
+    if (token_is_ident_named(&parser->current, "assert") && peek_next_type(parser) != TOK_ASSIGN) {
+        return parse_throw_stmt(parser, 1);
+    }
+    if (token_is_ident_named(&parser->current, "match") && peek_next_type(parser) != TOK_ASSIGN &&
+        peek_next_type(parser) != TOK_LPAREN && peek_next_type(parser) != TOK_DOT) {
+        return parse_match_stmt(parser);
     }
     if (match_tok(parser, TOK_IF)) {
         return parse_if_stmt(parser);
@@ -1755,6 +2453,22 @@ static void print_expr(const NovaExpr* expr) {
         case EXPR_VAR:
             printf("%.*s", expr->as.ident.length, expr->as.ident.start);
             break;
+        case EXPR_DICT:
+            printf("{...}");
+            break;
+        case EXPR_FSTRING:
+            printf("f\"...\"");
+            break;
+        case EXPR_SLICE:
+            print_expr(expr->as.slice.target);
+            printf("[:]");
+            break;
+        case EXPR_LISTCOMP:
+            printf("[... for ...]");
+            break;
+        case EXPR_SUPER:
+            printf("super()");
+            break;
         case EXPR_LIST:
             printf("[");
             for (int i = 0; i < expr->as.list_literal.count; i++) {
@@ -1838,6 +2552,14 @@ static void print_stmt(const NovaStmt* stmt, int indent) {
     if (!stmt) return;
     print_indent(indent);
     switch (stmt->kind) {
+        case STMT_MULTI_ASSIGN:
+        case STMT_ENUM:
+        case STMT_IMPORT:
+        case STMT_MATCH:
+        case STMT_THROW:
+        case STMT_ASSERT:
+            printf("(stmt)\n");
+            break;
         case STMT_EXPR:
             print_expr(stmt->as.expr);
             printf("\n");
@@ -1992,7 +2714,34 @@ static void free_expr(NovaExpr* expr) {
             expr->as.ident.start = NULL;
             expr->as.ident.length = 0;
             break;
+        case EXPR_FSTRING:
+            for (int i = 0; i < expr->as.fstring.count; i++) {
+                free_expr(expr->as.fstring.parts[i]);
+                free(expr->as.fstring.specs[i]);
+            }
+            free(expr->as.fstring.parts);
+            free(expr->as.fstring.specs);
+            break;
+        case EXPR_SLICE:
+            free_expr(expr->as.slice.target);
+            free_expr(expr->as.slice.start);
+            free_expr(expr->as.slice.end);
+            free_expr(expr->as.slice.step);
+            break;
+        case EXPR_SUPER:
+            free((void*)expr->as.super_ref.class_name);
+            free((void*)expr->as.super_ref.self_name);
+            break;
+        case EXPR_LISTCOMP:
+            free_expr(expr->as.listcomp.elem);
+            free_expr(expr->as.listcomp.iter);
+            free_expr(expr->as.listcomp.cond);
+            for (int i = 0; i < expr->as.listcomp.var_count; i++) free((void*)expr->as.listcomp.vars[i]);
+            free(expr->as.listcomp.vars);
+            free(expr->as.listcomp.var_lens);
+            break;
         case EXPR_LIST:
+        case EXPR_DICT:
             for (int i = 0; i < expr->as.list_literal.count; i++) {
                 free_expr(expr->as.list_literal.items[i]);
             }
@@ -2125,6 +2874,46 @@ void nova_free_stmt(NovaStmt* stmt) {
             stmt->as.for_stmt.var_length = 0;
             free_expr(stmt->as.for_stmt.iterable);
             nova_free_stmt(stmt->as.for_stmt.body);
+            for (int i = 0; i < stmt->as.for_stmt.more_count; i++) free((void*)stmt->as.for_stmt.more_vars[i]);
+            free((void*)stmt->as.for_stmt.more_vars);
+            free(stmt->as.for_stmt.more_lens);
+            break;
+        case STMT_ENUM:
+            free((void*)stmt->as.enum_def.name);
+            for (int i = 0; i < stmt->as.enum_def.count; i++) {
+                free((void*)stmt->as.enum_def.members[i]);
+                free_expr(stmt->as.enum_def.values[i]);
+            }
+            free((void*)stmt->as.enum_def.members);
+            free(stmt->as.enum_def.member_lens);
+            free(stmt->as.enum_def.values);
+            break;
+        case STMT_IMPORT:
+            free(stmt->as.import_stmt.path);
+            break;
+        case STMT_THROW:
+        case STMT_ASSERT:
+            free_expr(stmt->as.throw_stmt.value);
+            free_expr(stmt->as.throw_stmt.message);
+            break;
+        case STMT_MATCH:
+            free_expr(stmt->as.match_stmt.subject);
+            for (int i = 0; i < stmt->as.match_stmt.case_count; i++) {
+                for (int k = 0; k < stmt->as.match_stmt.pattern_counts[i]; k++) free_expr(stmt->as.match_stmt.patterns[i][k]);
+                free(stmt->as.match_stmt.patterns[i]);
+                nova_free_stmt(stmt->as.match_stmt.bodies[i]);
+            }
+            free(stmt->as.match_stmt.patterns);
+            free(stmt->as.match_stmt.pattern_counts);
+            free(stmt->as.match_stmt.bodies);
+            break;
+        case STMT_MULTI_ASSIGN:
+            for (int i = 0; i < stmt->as.multi_assign.count; i++) {
+                if (stmt->as.multi_assign.names) free((void*)stmt->as.multi_assign.names[i]);
+            }
+            free((void*)stmt->as.multi_assign.names);
+            free(stmt->as.multi_assign.lens);
+            free_expr(stmt->as.multi_assign.value);
             break;
         case STMT_FOR_RANGE:
             free((void*)stmt->as.for_range.var_start);
@@ -2154,6 +2943,7 @@ void nova_free_stmt(NovaStmt* stmt) {
                 nova_free_stmt(stmt->as.class_def.methods[i]);
             }
             free(stmt->as.class_def.methods);
+            free_expr(stmt->as.class_def.base);
             break;
         case STMT_TRY_CATCH:
             nova_free_stmt(stmt->as.try_catch.try_block);

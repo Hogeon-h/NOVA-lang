@@ -35,4 +35,10 @@ int nova_host_call_func(NovaEvaluator* eval, const char* func_name,
 /* 호스트 호출 한 번에 실행할 수 있는 문장 수 (0 = 무제한). 무한 루프 방지 */
 void nova_host_set_step_limit(NovaEvaluator* eval, long long max_steps);
 
+/* random() 시드. 같은 시드 → 같은 난수 (리플레이 · 멀티플레이). 기본은 고정값 */
+void nova_host_set_seed(NovaEvaluator* eval, unsigned long long seed);
+
+/* import "파일.nova" 를 찾을 폴더. NULL 이면 import 를 끈다 (기본). 이 폴더 밖 (절대 경로 · ..) 은 못 읽는다 */
+void nova_host_set_import_dir(NovaEvaluator* eval, const char* dir);
+
 #endif

@@ -17,7 +17,12 @@ typedef enum {
     EXPR_CHAINED_CMP,
     EXPR_CALL,
     EXPR_TERNARY,
-    EXPR_LAMBDA
+    EXPR_LAMBDA,
+    EXPR_DICT, /* list_literal.items 에 키, 값, 키, 값 … */
+    EXPR_FSTRING,
+    EXPR_SLICE,
+    EXPR_LISTCOMP,
+    EXPR_SUPER /* super(): string_val 에 클래스 이름, ident 는 못 쓰니 lambda_expr 재사용 안 함 */
 } NovaExprKind;
 
 typedef struct NovaExpr NovaExpr;
@@ -86,6 +91,31 @@ struct NovaExpr {
             int param_count;
             NovaExpr* body_expr;
         } lambda_expr;
+        struct {
+            NovaExpr** parts; /* 글자 부분은 EXPR_LITERAL_STRING */
+            char** specs;     /* {x:.1f} 의 ".1f" (없으면 NULL) */
+            int count;
+        } fstring;
+        struct {
+            NovaExpr* target;
+            NovaExpr* start; /* 없으면 NULL */
+            NovaExpr* end;
+            NovaExpr* step;
+        } slice;
+        struct {
+            const char* class_name;
+            int class_len;
+            const char* self_name;
+            int self_len;
+        } super_ref;
+        struct {
+            NovaExpr* elem;     /* [elem for var in iter if cond] */
+            const char** vars;  /* for a, b in ... 처럼 여러 개 가능 */
+            int* var_lens;
+            int var_count;
+            NovaExpr* iter;
+            NovaExpr* cond;     /* 없으면 NULL */
+        } listcomp;
     } as;
 };
 
@@ -106,7 +136,13 @@ typedef enum {
     STMT_FUNC_DEF,
     STMT_CLASS_DEF,
     STMT_TRY_CATCH,
-    STMT_BLOCK
+    STMT_BLOCK,
+    STMT_MULTI_ASSIGN,
+    STMT_ENUM,
+    STMT_IMPORT,
+    STMT_MATCH,
+    STMT_THROW,
+    STMT_ASSERT
 } NovaStmtKind;
 
 struct NovaStmt {
@@ -120,7 +156,26 @@ struct NovaStmt {
             int name_length;
             NovaTokenType op; /* TOK_ASSIGN, TOK_PLUS_EQ, TOK_MINUS_EQ, TOK_STAR_EQ, TOK_SLASH_EQ, TOK_DSLASH_EQ, TOK_PERCENT_EQ */
             NovaExpr* value;
+            int is_const;     /* const NAME = ... */
         } assign;
+        struct {
+            const char* name;
+            int name_len;
+            const char** members;
+            int* member_lens;
+            NovaExpr** values; /* 없으면 NULL (앞 값 + 1, 처음은 0) */
+            int count;
+        } enum_def;
+        struct {
+            char* path;
+            int path_len;
+        } import_stmt;
+        struct {
+            const char** names; /* a, b = ... */
+            int* lens;
+            int count;
+            NovaExpr* value;
+        } multi_assign;
         struct {
             NovaExpr* target;
             NovaExpr* index;
@@ -155,6 +210,9 @@ struct NovaStmt {
             int var_length;
             NovaExpr* iterable;
             NovaStmt* body; /* STMT_BLOCK */
+            const char** more_vars; /* for a, b in ...: var_start 가 a, 나머지가 여기 */
+            int* more_lens;
+            int more_count;
         } for_stmt;
         struct {
             const char* var_start;
@@ -178,7 +236,19 @@ struct NovaStmt {
             int name_length;
             NovaStmt** methods;
             int method_count;
+            NovaExpr* base; /* class B(A): 의 A (없으면 NULL) */
         } class_def;
+        struct {
+            NovaExpr* subject;
+            NovaExpr*** patterns; /* case 마다 패턴 목록 (case _ 는 0 개) */
+            int* pattern_counts;
+            NovaStmt** bodies;
+            int case_count;
+        } match_stmt;
+        struct {
+            NovaExpr* value;   /* throw 값 · assert 조건 */
+            NovaExpr* message; /* assert 메시지 (없으면 NULL) */
+        } throw_stmt;
         struct {
             NovaStmt* try_block;
             const char* err_var_start;
@@ -204,6 +274,12 @@ typedef struct {
     NovaToken current;
     NovaToken previous;
     int had_error;
+    /* super() 용: 지금 파싱 중인 클래스 이름 · 메서드의 첫 매개변수(self) 이름 */
+    const char* cur_class;
+    int cur_class_len;
+    const char* cur_self;
+    int cur_self_len;
+    int next_is_method;
 } NovaParser;
 
 void nova_parser_init(NovaParser* parser, NovaLexer* lexer);

@@ -1,5 +1,12 @@
 #include "eval.h"
 #include "mem.h"
+#include "nstr.h"
+#include "lexer.h"
+
+typedef struct {
+    char** paths;
+    int count;
+} NovaModules;
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
@@ -7,6 +14,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +48,7 @@ static int env_get_raw(const NovaEnv* env, const char* name, int len, NovaValue*
 static int env_get_in_eval(const NovaEvaluator* eval, const NovaEnv* env,
                            const char* name, int len, NovaValue* out);
 static void runtime_error(NovaEvaluator* eval, int line, const char* msg);
+static void runtime_errorf(NovaEvaluator* eval, int line, const char* fmt, ...);
 static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr);
 #if defined(_MSC_VER)
 #define NOVA_NOINLINE __declspec(noinline)
@@ -50,6 +59,11 @@ static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStm
 static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt);
 static NOVA_NOINLINE NovaExecResult exec_for_lazy_range(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt, const NovaExpr* call);
 static int call_has_named_args(const NovaExpr* call);
+static void nova_exec_import(NovaEvaluator* eval, const char* path, int line);
+static int env_has_const(const NovaEnv* env, const char* name, int len);
+static void env_mark_const(NovaEnv* env, const char* name, int len);
+static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr);
+static int is_const_name(NovaEvaluator* eval, NovaEnv* env, const char* name, int len, int line);
 
 /* --- OOP / Lambda / Error Helpers --- */
 
@@ -148,20 +162,26 @@ static int instance_set_prop(NovaEvaluator* eval, NovaInstance* inst,
     return 1;
 }
 
-static const NovaStmt* class_find_method(const NovaClass* cls, const char* name, int len) {
-    if (!cls || !cls->decl || cls->decl->kind != STMT_CLASS_DEF) return NULL;
-    NovaStmt* const* methods = cls->decl->as.class_def.methods;
-    int count = cls->decl->as.class_def.method_count;
-    for (int i = 0; i < count; i++) {
-        const NovaStmt* m = methods[i];
-        if (m && m->kind == STMT_FUNC_DEF &&
-            m->as.func_def.name_length == len &&
-            strncmp(m->as.func_def.name_start, name, (size_t)len) == 0) {
-            return m;
+/* 메서드 찾기: 자기 클래스 → 부모 → 그 부모 … (owner 에 찾은 클래스) */
+static const NovaStmt* class_find_method_owner(const NovaClass* cls, const char* name, int len, const NovaClass** owner) {
+    for (int depth = 0; cls && depth < 64; cls = cls->base, depth++) {
+        if (!cls->decl || cls->decl->kind != STMT_CLASS_DEF) continue;
+        NovaStmt* const* methods = cls->decl->as.class_def.methods;
+        int count = cls->decl->as.class_def.method_count;
+        for (int i = 0; i < count; i++) {
+            const NovaStmt* m = methods[i];
+            if (m && m->kind == STMT_FUNC_DEF &&
+                m->as.func_def.name_length == len &&
+                strncmp(m->as.func_def.name_start, name, (size_t)len) == 0) {
+                if (owner) *owner = cls;
+                return m;
+            }
         }
     }
     return NULL;
 }
+
+
 
 static int instance_get_prop_or_method(NovaEvaluator* eval, NovaValue target,
                                      const char* name, int len,
@@ -176,16 +196,16 @@ static int instance_get_prop_or_method(NovaEvaluator* eval, NovaValue target,
         *out = nova_clone_value(inst->prop_values[idx]);
         return 1;
     }
-    const NovaStmt* method_decl = class_find_method(inst->klass, name, len);
+    const NovaClass* owner = inst->klass;
+    const NovaStmt* method_decl = class_find_method_owner(inst->klass, name, len, &owner);
     if (method_decl) {
-        NovaEnv* m_closure = inst->klass ? inst->klass->closure : eval->globals;
+        NovaEnv* m_closure = owner && owner->closure ? owner->closure : eval->globals;
         NovaValue fn_val = nova_val_func(method_decl, m_closure);
         *out = make_bound_method_value(target, fn_val);
         nova_free_value(&fn_val);
         return 1;
     }
-    fprintf(stderr, "[line %d] Runtime error: Undefined property '%.*s'\n", line, len, name);
-    eval->had_error = 1;
+    runtime_errorf(eval, line, "Undefined property '%.*s'", len, name);
     return 0;
 }
 
@@ -251,6 +271,13 @@ static int env_is_declared_global(const NovaEnv* env, const char* name, int len)
         }
     }
     return 0;
+}
+
+/* Python 과 같은 나머지: 결과 부호가 나누는 수를 따른다 (-7 % 3 == 2). 각도 · 랩 순환 계산용 */
+static double nova_mod(double a, double b) {
+    double r = fmod(a, b);
+    if (r != 0.0 && ((r < 0.0) != (b < 0.0))) r += b;
+    return r;
 }
 
 static int env_find_local(const NovaEnv* env, const char* name, int len);
@@ -431,7 +458,7 @@ static int eval_numeric_compound(NovaEvaluator* eval, NovaTokenType op,
             runtime_error(eval, line, "Modulo by zero in '%='");
             return 0;
         }
-        *out = nova_val_number(fmod(a, b));
+        *out = nova_val_number(nova_mod(a, b));
         return 1;
     }
 
@@ -440,34 +467,26 @@ static int eval_numeric_compound(NovaEvaluator* eval, NovaTokenType op,
 }
 
 /* 변수가 직접 바인딩된 NovaList*를 CoW로 분리한 뒤 대상 환경에도 반영 */
-static int cow_prepare_var_list(NovaEvaluator* eval, NovaEnv* env,
-                                const char* name, int len,
-                                NovaValue* target_val, int line) {
-    if (!target_val || target_val->kind != VAL_LIST ||
-        !target_val->as.list_val || target_val->as.list_val->ref_count <= 0) {
-        return 0;
+
+/* 리스트 · dict 공통: 고칠 수 있는 그릇인지 · 그 객체 주소 · 공유돼 있으면 칸 안에서 복사 */
+static int is_container(NovaValue v) {
+    return (v.kind == VAL_LIST && v.as.list_val) || (v.kind == VAL_DICT && v.as.dict_val);
+}
+static const void* container_id(NovaValue v) {
+    return v.kind == VAL_LIST ? (const void*)v.as.list_val : v.kind == VAL_DICT ? (const void*)v.as.dict_val : NULL;
+}
+static int container_detach(NovaValue* slot) {
+    if (slot->kind == VAL_LIST) {
+        return slot->as.list_val->ref_count <= 1 || nova_list_detach_for_mutation(&slot->as.list_val);
     }
-    if (target_val->as.list_val->ref_count == 1) {
-        return 1;
-    }
-    if (!nova_list_detach_for_mutation(&target_val->as.list_val)) {
-        runtime_error(eval, line, "Out of memory detaching shared list");
-        return 0;
-    }
-    NovaEnv* write_env = resolve_target_env_for_name(eval, env, name, len);
-    if (write_env == env && name && len >= 0 && env_find_local(env, name, len) < 0) {
-        NovaEnv* owner = env->parent;
-        while (owner && env_find_local(owner, name, len) < 0) owner = owner->parent;
-        if (owner) write_env = owner;
-    }
-    if (write_env && name && len >= 0) {
-        env_set_local(write_env, name, len, *target_val);
+    if (slot->kind == VAL_DICT) {
+        return slot->as.dict_val->ref_count <= 1 || nova_dict_detach_for_mutation(&slot->as.dict_val);
     }
     return 1;
 }
 
-/* lvalue 식(변수 · m[i] · obj.prop 와 그 조합)이 가리키는 실제 값 칸을 찾는다.
-   가는 길에 공유된 리스트(ref_count > 1)는 그 칸 안에서 복사(CoW)해 두므로, 돌려준 칸의 리스트는 바로 고쳐도 된다.
+/* lvalue 식(변수 · m[i] · d["k"] · obj.prop 와 그 조합)이 가리키는 실제 값 칸을 찾는다.
+   가는 길에 공유된 리스트 · dict(ref_count > 1)는 그 칸 안에서 복사(CoW)해 두므로, 돌려준 칸은 바로 고쳐도 된다.
    임시 값이라 칸이 없으면 NULL (오류 아님) */
 static NovaValue* resolve_mut_slot(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* e, int line) {
     if (!e || eval->had_error) return NULL;
@@ -485,24 +504,28 @@ static NovaValue* resolve_mut_slot(NovaEvaluator* eval, NovaEnv* env, const Nova
         return idx >= 0 ? &w->values[idx] : NULL;
     }
     if (e->kind == EXPR_INDEX) {
-        /* 인덱스를 먼저 계산 (함수 호출 등으로 리스트가 바뀌어도 칸 포인터가 안 깨지게) */
+        /* 인덱스 · 키를 먼저 계산 (함수 호출 등으로 그릇이 바뀌어도 칸 포인터가 안 깨지게) */
         NovaValue iv = eval_expr(eval, env, e->as.index.index);
-        if (eval->had_error || iv.kind != VAL_NUMBER) {
+        if (eval->had_error) {
             nova_free_value(&iv);
             return NULL;
         }
-        double raw = iv.as.number_val;
-        nova_free_value(&iv);
         NovaValue* parent = resolve_mut_slot(eval, env, e->as.index.target, line);
-        if (!parent || parent->kind != VAL_LIST || !parent->as.list_val) return NULL;
-        if (parent->as.list_val->ref_count > 1 &&
-            !nova_list_detach_for_mutation(&parent->as.list_val)) {
-            runtime_error(eval, line, "Out of memory detaching shared list");
-            return NULL;
+        NovaValue* out = NULL;
+        if (parent && is_container(*parent)) {
+            if (!container_detach(parent)) {
+                runtime_error(eval, line, "Out of memory detaching shared value");
+            } else if (parent->kind == VAL_LIST && iv.kind == VAL_NUMBER) {
+                long i = 0;
+                if (resolve_index(parent->as.list_val->count, iv.as.number_val, &i)) {
+                    out = &parent->as.list_val->items[i];
+                }
+            } else if (parent->kind == VAL_DICT) {
+                out = nova_dict_get(parent->as.dict_val, iv);
+            }
         }
-        long i = 0;
-        if (!resolve_index(parent->as.list_val->count, raw, &i)) return NULL;
-        return &parent->as.list_val->items[i];
+        nova_free_value(&iv);
+        return out;
     }
     if (e->kind == EXPR_GET_PROP) {
         NovaValue obj = eval_expr(eval, env, e->as.prop.target);
@@ -528,42 +551,34 @@ static NovaValue* resolve_mut_slot(NovaEvaluator* eval, NovaEnv* env, const Nova
     return NULL;
 }
 
-/* push/pop/insert/sort/m[i] = v 처럼 리스트를 그 자리에서 고치기 전에 부른다.
-   target 은 arg 식을 계산한 값 (리스트). 성공하면 target 이 원래 칸의 리스트와 같은 것을 가리킨다 */
+/* push/pop/insert/sort/m[i] = v/d[k] = v 처럼 리스트 · dict 를 그 자리에서 고치기 전에 부른다.
+   target 은 arg 식을 계산한 값. 성공하면 target 이 원래 칸의 그릇과 같은 것을 가리킨다 */
 static int cow_prepare_target(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* arg,
                               NovaValue* target, int line) {
-    if (arg && arg->kind == EXPR_VAR) {
-        return cow_prepare_var_list(eval, env, arg->as.ident.start, arg->as.ident.length, target, line);
-    }
-    if (arg && (arg->kind == EXPR_INDEX || arg->kind == EXPR_GET_PROP) &&
-        target->kind == VAL_LIST && target->as.list_val) {
-        NovaList* seen = target->as.list_val;
-        /* 칸을 찾는 동안 우리 임시 참조가 끼지 않게 먼저 놓는다 */
-        nova_list_retain(seen);
-        nova_free_value(target);
+    if (arg && is_container(*target) &&
+        (arg->kind == EXPR_VAR || arg->kind == EXPR_INDEX || arg->kind == EXPR_GET_PROP)) {
+        const void* seen = container_id(*target);
+        NovaValue keep = *target; /* 칸을 찾는 동안 우리 임시 참조가 끼지 않게 놓되, 객체는 살려 둔다 */
         *target = nova_val_none();
         NovaValue* slot = resolve_mut_slot(eval, env, arg, line);
         if (eval->had_error) {
-            nova_list_release(seen);
+            nova_free_value(&keep);
             return 0;
         }
-        if (slot && slot->kind == VAL_LIST && slot->as.list_val == seen) {
-            nova_list_release(seen);
-            if (slot->as.list_val->ref_count > 1 &&
-                !nova_list_detach_for_mutation(&slot->as.list_val)) {
-                runtime_error(eval, line, "Out of memory detaching shared list");
+        if (slot && is_container(*slot) && container_id(*slot) == seen) {
+            nova_free_value(&keep); /* 이제 칸 쪽 참조만 남는다 */
+            if (!container_detach(slot)) {
+                runtime_error(eval, line, "Out of memory detaching shared value");
                 return 0;
             }
             *target = nova_clone_value(*slot);
             return 1;
         }
-        /* 칸을 못 찾음 (임시 값): 예전처럼 복사본에만 반영 */
-        target->kind = VAL_LIST;
-        target->as.list_val = seen;
+        /* 칸을 못 찾음 (임시 값): 복사본에만 반영 */
+        *target = keep;
     }
-    if (target->kind == VAL_LIST && target->as.list_val && target->as.list_val->ref_count > 1 &&
-        !nova_list_detach_for_mutation(&target->as.list_val)) {
-        runtime_error(eval, line, "Out of memory detaching shared list");
+    if (is_container(*target) && !container_detach(target)) {
+        runtime_error(eval, line, "Out of memory detaching shared value");
         return 0;
     }
     return 1;
@@ -642,7 +657,71 @@ static int compare_sortable_values(NovaValue a, NovaValue b, int* out_cmp) {
         *out_cmp = c;
         return 1;
     }
+    if (a.kind == VAL_LIST && a.as.list_val && b.as.list_val) {
+        /* 리스트는 앞에서부터 (key=lambda c: [c.pos, c.name] 처럼 여러 기준) */
+        int na = a.as.list_val->count, nb = b.as.list_val->count;
+        for (int i = 0; i < na && i < nb; i++) {
+            int c = 0;
+            if (!compare_sortable_values(a.as.list_val->items[i], b.as.list_val->items[i], &c)) return 0;
+            if (c != 0) {
+                *out_cmp = c;
+                return 1;
+            }
+        }
+        *out_cmp = (na > nb) - (na < nb);
+        return 1;
+    }
     return 0;
+}
+
+/* 정렬 · min · max 공통: key 함수 결과로 비교한 순서 (안정 정렬). 실패하면 NULL + 오류 */
+static int* keyed_order(NovaEvaluator* eval, const NovaValue* items, int n, NovaValue keyfn,
+                        int reverse, int line, const char* who) {
+    NovaValue* keys = (NovaValue*)calloc((size_t)(n > 0 ? n : 1), sizeof(NovaValue));
+    int* idx = (int*)malloc(sizeof(int) * (size_t)(n > 0 ? n : 1));
+    int* tmp = (int*)malloc(sizeof(int) * (size_t)(n > 0 ? n : 1));
+    int ok = keys && idx && tmp;
+    for (int i = 0; ok && i < n; i++) {
+        idx[i] = i;
+        keys[i] = keyfn.kind == VAL_NONE ? nova_clone_value(items[i])
+                                         : nova_call_value(eval, keyfn, 1, &items[i], line);
+        if (eval->had_error) ok = 0;
+    }
+    /* 아래에서 위로 병합 정렬 */
+    for (int width = 1; ok && width < n; width *= 2) {
+        for (int lo = 0; ok && lo < n; lo += 2 * width) {
+            int mid = lo + width < n ? lo + width : n;
+            int hi = lo + 2 * width < n ? lo + 2 * width : n;
+            int a = lo, b = mid, k = lo;
+            while (a < mid && b < hi) {
+                int c = 0;
+                if (!compare_sortable_values(keys[idx[a]], keys[idx[b]], &c)) {
+                    ok = 0;
+                    break;
+                }
+                if (reverse) c = -c;
+                tmp[k++] = (c <= 0) ? idx[a++] : idx[b++];
+            }
+            while (ok && a < mid) tmp[k++] = idx[a++];
+            while (ok && b < hi) tmp[k++] = idx[b++];
+            if (ok) memcpy(idx + lo, tmp + lo, sizeof(int) * (size_t)(hi - lo));
+        }
+    }
+    if (!ok && !eval->had_error) {
+        char msg[128];
+        snprintf(msg, sizeof msg, "%s() needs comparable values (numbers, strings or lists of them)", who);
+        runtime_error(eval, line, keys && idx && tmp ? msg : "Out of memory sorting");
+    }
+    if (keys) {
+        for (int i = 0; i < n; i++) nova_free_value(&keys[i]);
+    }
+    free(keys);
+    free(tmp);
+    if (!ok) {
+        free(idx);
+        return NULL;
+    }
+    return idx;
 }
 
 static int list_sort_in_place(NovaList* list) {
@@ -744,6 +823,9 @@ static int is_truthy(NovaValue v) {
         case VAL_STRING:
             return v.as.string_val.length > 0;
         case VAL_LIST:
+            return v.as.list_val && v.as.list_val->count > 0;
+        case VAL_DICT:
+            return v.as.dict_val && v.as.dict_val->count > 0;
         case VAL_FUNC:
         case VAL_NATIVE_FUNC:
         case VAL_CLASS:
@@ -755,62 +837,225 @@ static int is_truthy(NovaValue v) {
     }
 }
 
-static void print_value_inner(NovaValue val, int in_list) {
+/* 값을 글자로 (print · str() · join · f-string 이 모두 이걸 쓴다).
+   quoted: 리스트 · dict 안에서처럼 문자열에 따옴표 */
+static void value_append(NovaStrBuf* sb, NovaValue val, int quoted, int depth) {
+    char num[64];
+    if (depth > 64) { /* 자기 자신을 담은 리스트 등 */
+        nova_sb_append_cstr(sb, "...");
+        return;
+    }
     switch (val.kind) {
         case VAL_NONE:
-            printf("None");
+            nova_sb_append_cstr(sb, "None");
             break;
         case VAL_BOOL:
-            printf("%s", val.as.bool_val ? "True" : "False");
+            nova_sb_append_cstr(sb, val.as.bool_val ? "True" : "False");
             break;
         case VAL_NUMBER:
-            if (isfinite(val.as.number_val) &&
-                fabs(val.as.number_val - trunc(val.as.number_val)) < 1e-12) {
-                double norm = (val.as.number_val == 0.0) ? 0.0 : val.as.number_val;
-                printf("%.0f", norm);
-            } else {
-                printf("%g", val.as.number_val);
-            }
+            nova_sb_append(sb, num, nova_format_number(val.as.number_val, num, sizeof num));
             break;
         case VAL_STRING:
-            if (in_list) {
-                printf("\"%.*s\"", val.as.string_val.length, val.as.string_val.chars);
-            } else {
-                printf("%.*s", val.as.string_val.length, val.as.string_val.chars);
-            }
+            if (quoted) nova_sb_append_char(sb, '"');
+            nova_sb_append(sb, val.as.string_val.chars, val.as.string_val.length);
+            if (quoted) nova_sb_append_char(sb, '"');
             break;
-        case VAL_LIST: {
-            putchar('[');
+        case VAL_LIST:
+            nova_sb_append_char(sb, '[');
             if (val.as.list_val) {
                 for (int i = 0; i < val.as.list_val->count; i++) {
-                    if (i > 0) printf(", ");
-                    print_value_inner(val.as.list_val->items[i], 1);
+                    if (i > 0) nova_sb_append_cstr(sb, ", ");
+                    value_append(sb, val.as.list_val->items[i], 1, depth + 1);
                 }
             }
-            putchar(']');
+            nova_sb_append_char(sb, ']');
             break;
-        }
+        case VAL_DICT:
+            nova_sb_append_char(sb, '{');
+            if (val.as.dict_val) {
+                for (int i = 0; i < val.as.dict_val->count; i++) {
+                    if (i > 0) nova_sb_append_cstr(sb, ", ");
+                    value_append(sb, val.as.dict_val->keys[i], 1, depth + 1);
+                    nova_sb_append_cstr(sb, ": ");
+                    value_append(sb, val.as.dict_val->values[i], 1, depth + 1);
+                }
+            }
+            nova_sb_append_char(sb, '}');
+            break;
         case VAL_FUNC:
         case VAL_NATIVE_FUNC:
         case VAL_BOUND_METHOD:
-            printf("<function>");
+            nova_sb_append_cstr(sb, "<function>");
             break;
         case VAL_CLASS:
-            printf("<class %s>", (val.as.class_val && val.as.class_val->name) ? val.as.class_val->name : "Class");
+            nova_sb_append_cstr(sb, "<class ");
+            nova_sb_append_cstr(sb, (val.as.class_val && val.as.class_val->name) ? val.as.class_val->name : "Class");
+            nova_sb_append_char(sb, '>');
             break;
-        case VAL_INSTANCE: {
-            const char* cname = (val.as.instance_val && val.as.instance_val->klass &&
-                                 val.as.instance_val->klass->name)
-                                    ? val.as.instance_val->klass->name
-                                    : "Instance";
-            printf("<%s instance>", cname);
+        case VAL_INSTANCE:
+            nova_sb_append_char(sb, '<');
+            nova_sb_append_cstr(sb, (val.as.instance_val && val.as.instance_val->klass &&
+                                     val.as.instance_val->klass->name)
+                                        ? val.as.instance_val->klass->name : "Instance");
+            nova_sb_append_cstr(sb, " instance>");
             break;
-        }
     }
 }
 
+/* 값 → 새 C 문자열 (free 는 호출한 쪽) */
+static char* value_to_text(NovaValue v, int quoted, int* out_len) {
+    NovaStrBuf sb;
+    nova_sb_init(&sb);
+    value_append(&sb, v, quoted, 0);
+    return nova_sb_take(&sb, out_len);
+}
+
+static int spec_has_align(const char* spec) {
+    if (!spec || !spec[0]) return 0;
+    return spec[0] == '<' || spec[0] == '>' || spec[0] == '^' ||
+           (spec[1] == '<' || spec[1] == '>' || spec[1] == '^');
+}
+
+/* 형식 지정: [[채움]정렬][+][0][너비][,][.자리수][종류]  (Python format 과 같은 모양)
+   정렬 < > ^, 종류 f e g d % x s.  예) ".1f" "5.2f" ">8" "^10" "," "+.3f" "03d" ".0%" */
+static int format_with_spec(NovaStrBuf* out, NovaValue v, const char* spec) {
+    char fill = ' ', align = 0, sign = 0, type = 0;
+    int zero = 0, width = 0, comma = 0, prec = -1;
+    const char* p = spec ? spec : "";
+    if (p[0] && (p[1] == '<' || p[1] == '>' || p[1] == '^')) {
+        fill = p[0];
+        align = p[1];
+        p += 2;
+    } else if (p[0] == '<' || p[0] == '>' || p[0] == '^') {
+        align = *p++;
+    }
+    if (*p == '+' || *p == '-' || *p == ' ') sign = *p++;
+    if (*p == '0') {
+        zero = 1;
+        p++;
+    }
+    while (*p >= '0' && *p <= '9') width = width * 10 + (*p++ - '0');
+    if (*p == ',') {
+        comma = 1;
+        p++;
+    }
+    if (*p == '.') {
+        p++;
+        prec = 0;
+        while (*p >= '0' && *p <= '9') prec = prec * 10 + (*p++ - '0');
+    }
+    if (*p) type = *p++;
+    if (*p || width > 1000 || prec > 100) return 0; /* 모르는 형식 */
+
+    NovaStrBuf body;
+    nova_sb_init(&body);
+    int is_num = (v.kind == VAL_NUMBER);
+    if (type && type != 's' && !is_num) {
+        nova_sb_free(&body);
+        return 0;
+    }
+    if (is_num && type != 's') {
+        double x = v.as.number_val;
+        char buf[160];
+        char flag[2] = {sign == '+' ? '+' : sign == ' ' ? ' ' : 0, 0};
+        if (type == 'f' || type == 'e' || type == 'g') {
+            char f[16];
+            snprintf(f, sizeof f, "%%%s.%d%c", flag, prec < 0 ? 6 : prec, type);
+            snprintf(buf, sizeof buf, f, x);
+        } else if (type == '%') {
+            char f[16];
+            snprintf(f, sizeof f, "%%%s.%df%%%%", flag, prec < 0 ? 6 : prec);
+            snprintf(buf, sizeof buf, f, x * 100.0);
+        } else if (type == 'd') {
+            if (x != trunc(x)) {
+                nova_sb_free(&body);
+                return 0;
+            }
+            snprintf(buf, sizeof buf, sign == '+' ? "%+.0f" : "%.0f", x);
+        } else if (type == 'x') {
+            snprintf(buf, sizeof buf, "%llx", (unsigned long long)(long long)x);
+        } else if (prec >= 0) { /* 종류 없이 .2 → 유효숫자처럼 고정 소수 */
+            snprintf(buf, sizeof buf, sign == '+' ? "%+.*f" : "%.*f", prec, x);
+        } else {
+            nova_format_number(x, buf, sizeof buf);
+            if (sign == '+' && x >= 0) {
+                memmove(buf + 1, buf, strlen(buf) + 1);
+                buf[0] = '+';
+            }
+        }
+        if (comma) { /* 정수 부분에 천 단위 쉼표 */
+            char* dot = strpbrk(buf, ".e%");
+            int intlen = dot ? (int)(dot - buf) : (int)strlen(buf);
+            int start = (buf[0] == '-' || buf[0] == '+') ? 1 : 0;
+            nova_sb_append(&body, buf, start);
+            int digits = intlen - start;
+            for (int i = 0; i < digits; i++) {
+                if (i > 0 && (digits - i) % 3 == 0) nova_sb_append_char(&body, ',');
+                nova_sb_append_char(&body, buf[start + i]);
+            }
+            nova_sb_append_cstr(&body, buf + intlen);
+        } else {
+            nova_sb_append_cstr(&body, buf);
+        }
+        if (!align) align = '>';
+    } else {
+        value_append(&body, v, 0, 0);
+        if (prec >= 0 && v.kind == VAL_STRING) { /* 문자열 .5 → 앞 5 글자 */
+            int keep = nova_utf8_offset(body.data ? body.data : "", body.len, prec);
+            body.len = keep;
+            if (body.data) body.data[keep] = '\0';
+        }
+        if (!align) align = '<';
+    }
+    int shown = nova_utf8_count(body.data ? body.data : "", body.len);
+    int pad = width > shown ? width - shown : 0;
+    if (zero && is_num && !spec_has_align(spec)) {
+        /* 0 채우기: 부호 뒤에 */
+        int sgn = body.len > 0 && (body.data[0] == '-' || body.data[0] == '+');
+        nova_sb_append(out, body.data, sgn);
+        for (int i = 0; i < pad; i++) nova_sb_append_char(out, '0');
+        nova_sb_append(out, body.data + sgn, body.len - sgn);
+    } else {
+        int left = align == '<' ? 0 : align == '^' ? pad / 2 : pad;
+        for (int i = 0; i < left; i++) nova_sb_append_char(out, fill);
+        nova_sb_append(out, body.data, body.len);
+        for (int i = 0; i < pad - left; i++) nova_sb_append_char(out, fill);
+    }
+    nova_sb_free(&body);
+    return 1;
+}
+
+/* stdlib 의 format(값, "형식") */
+char* nova_format_value(NovaValue v, const char* spec, int* out_len) {
+    NovaStrBuf sb;
+    nova_sb_init(&sb);
+    if (!format_with_spec(&sb, v, spec)) {
+        nova_sb_free(&sb);
+        return NULL;
+    }
+    return nova_sb_take(&sb, out_len);
+}
+
+void nova_raise(NovaEvaluator* eval, const char* msg) {
+    if (eval) runtime_error(eval, eval->current_line, msg ? msg : "Runtime error");
+}
+
+/* stdlib.c 가 쓰는 값 → 글자 */
+char* nova_value_to_text(NovaValue v, int quoted, int* out_len) {
+    return value_to_text(v, quoted, out_len);
+}
+int nova_values_equal(NovaValue a, NovaValue b);
+int nova_is_truthy(NovaValue v) {
+    return is_truthy(v);
+}
+
 void nova_print_value(NovaValue val) {
-    print_value_inner(val, 0);
+    int n = 0;
+    char* t = value_to_text(val, 0, &n);
+    if (t) {
+        fwrite(t, 1, (size_t)n, stdout);
+        free(t);
+    }
 }
 
 /* --- Environment (Scope) --- */
@@ -903,6 +1148,15 @@ static void runtime_error(NovaEvaluator* eval, int line, const char* msg) {
     }
 }
 
+static void runtime_errorf(NovaEvaluator* eval, int line, const char* fmt, ...) {
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    runtime_error(eval, line, msg);
+}
+
 static int values_equal(NovaValue a, NovaValue b) {
     if (a.kind != b.kind) {
         if ((a.kind == VAL_NUMBER && b.kind == VAL_BOOL) ||
@@ -933,6 +1187,16 @@ static int values_equal(NovaValue a, NovaValue b) {
                 if (!values_equal(a.as.list_val->items[i], b.as.list_val->items[i])) {
                     return 0;
                 }
+            }
+            return 1;
+        }
+        case VAL_DICT: {
+            if (a.as.dict_val == b.as.dict_val) return 1;
+            if (!a.as.dict_val || !b.as.dict_val) return 0;
+            if (a.as.dict_val->count != b.as.dict_val->count) return 0;
+            for (int i = 0; i < a.as.dict_val->count; i++) {
+                NovaValue* bv = nova_dict_get(b.as.dict_val, a.as.dict_val->keys[i]);
+                if (!bv || !values_equal(a.as.dict_val->values[i], *bv)) return 0;
             }
             return 1;
         }
@@ -1029,8 +1293,13 @@ static NovaValue string_reverse_val(const char* chars, int len) {
     if (!buf) {
         return nova_val_none();
     }
-    for (int i = 0; i < len; i++) {
-        buf[i] = chars[len - 1 - i];
+    /* 글자 단위로 뒤집기 (한글이 안 깨지게) */
+    int w = len;
+    for (int i = 0; i < len;) {
+        int cl = nova_utf8_char_len(chars, len, i);
+        w -= cl;
+        memcpy(buf + w, chars + i, (size_t)cl);
+        i += cl;
     }
     buf[len] = '\0';
     NovaValue out;
@@ -1146,14 +1415,18 @@ static NovaList* list_slice(const NovaList* src, long start_raw, long end_raw, i
     return out;
 }
 
+/* 문자열 슬라이스: 인덱스는 글자 단위 (한글 등 UTF-8) */
 static NovaValue string_slice_val(const char* chars, int len, long start_raw, long end_raw, int has_end) {
     long s = 0, e = 0;
-    normalize_slice_bounds(len, start_raw, end_raw, has_end, &s, &e);
+    int nchars = nova_utf8_count(chars, len);
+    normalize_slice_bounds(nchars, start_raw, end_raw, has_end, &s, &e);
     if (e <= s) {
         return nova_val_string_n("", 0);
     }
-    const char* base = chars ? (chars + s) : "";
-    return nova_val_string_n(base, (int)(e - s));
+    int bs = nova_utf8_offset(chars, len, (int)s);
+    int be = nova_utf8_offset(chars, len, (int)e);
+    const char* base = chars ? (chars + bs) : "";
+    return nova_val_string_n(base, be - bs);
 }
 
 static NovaValue string_case_val(const char* chars, int len, int to_upper) {
@@ -1311,40 +1584,7 @@ static NovaValue string_replace_val(const char* src, int src_len,
 }
 
 static char* value_to_cstr_alloc(NovaValue v, int* out_len) {
-    char tmp[128];
-    if (v.kind == VAL_STRING) {
-        int len = v.as.string_val.length;
-        char* s = nova_dup_n(v.as.string_val.chars, len);
-        if (s && out_len) *out_len = len;
-        return s;
-    }
-    if (v.kind == VAL_NUMBER) {
-        if (isfinite(v.as.number_val) &&
-            fabs(v.as.number_val - trunc(v.as.number_val)) < 1e-12) {
-            double norm = (v.as.number_val == 0.0) ? 0.0 : v.as.number_val;
-            snprintf(tmp, sizeof(tmp), "%.0f", norm);
-        } else {
-            snprintf(tmp, sizeof(tmp), "%g", v.as.number_val);
-        }
-        int len = (int)strlen(tmp);
-        char* s = nova_dup_n(tmp, len);
-        if (s && out_len) *out_len = len;
-        return s;
-    }
-    if (v.kind == VAL_BOOL) {
-        const char* b = v.as.bool_val ? "True" : "False";
-        int len = (int)strlen(b);
-        char* s = nova_dup_n(b, len);
-        if (s && out_len) *out_len = len;
-        return s;
-    }
-    if (v.kind == VAL_NONE) {
-        int len = 4;
-        char* s = nova_dup_n("None", len);
-        if (s && out_len) *out_len = len;
-        return s;
-    }
-    return NULL;
+    return value_to_text(v, 0, out_len);
 }
 
 static NovaValue list_join_val(const NovaList* list, const char* sep, int sep_len) {
@@ -1423,6 +1663,7 @@ static const char* type_name_of_value(NovaValue v) {
         case VAL_BOUND_METHOD: return "func";
         case VAL_CLASS: return "class";
         case VAL_INSTANCE: return "instance";
+        case VAL_DICT: return "dict";
     }
     return "none";
 }
@@ -1442,6 +1683,10 @@ static int eval_cmp_step(NovaEvaluator* eval, NovaTokenType op,
             *out_bool = list_contains_value(right.as.list_val, left);
             return 1;
         }
+        if (right.kind == VAL_DICT) {
+            *out_bool = nova_dict_find(right.as.dict_val, left) >= 0;
+            return 1;
+        }
         if (right.kind == VAL_STRING) {
             if (left.kind != VAL_STRING) {
                 runtime_error(eval, line, "'in' on a string requires a string left operand");
@@ -1452,12 +1697,16 @@ static int eval_cmp_step(NovaEvaluator* eval, NovaTokenType op,
                 left.as.string_val.chars, left.as.string_val.length);
             return 1;
         }
-        runtime_error(eval, line, "'in' requires a list or string on the right");
+        runtime_error(eval, line, "'in' requires a list, dict or string on the right");
         return 0;
     }
     if (op == TOK_NOT) { /* 'not in' */
         if (right.kind == VAL_LIST) {
             *out_bool = !list_contains_value(right.as.list_val, left);
+            return 1;
+        }
+        if (right.kind == VAL_DICT) {
+            *out_bool = nova_dict_find(right.as.dict_val, left) < 0;
             return 1;
         }
         if (right.kind == VAL_STRING) {
@@ -1470,12 +1719,17 @@ static int eval_cmp_step(NovaEvaluator* eval, NovaTokenType op,
                 left.as.string_val.chars, left.as.string_val.length);
             return 1;
         }
-        runtime_error(eval, line, "'not in' requires a list or string on the right");
+        runtime_error(eval, line, "'not in' requires a list, dict or string on the right");
         return 0;
     }
     if (op == TOK_LT || op == TOK_LTE || op == TOK_GT || op == TOK_GTE) {
         if (left.kind != VAL_NUMBER || right.kind != VAL_NUMBER) {
-            runtime_error(eval, line, "Comparison requires numeric operands");
+            int c = 0;
+            if (compare_sortable_values(left, right, &c)) {
+                *out_bool = op == TOK_LT ? c < 0 : op == TOK_LTE ? c <= 0 : op == TOK_GT ? c > 0 : c >= 0;
+                return 1;
+            }
+            runtime_error(eval, line, "Comparison requires two numbers, strings or lists");
             return 0;
         }
         double a = left.as.number_val;
@@ -1579,6 +1833,8 @@ static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* 
     } else if (op == TOK_IN) {
         if (right.kind == VAL_LIST) {
             res = nova_val_bool(list_contains_value(right.as.list_val, left));
+        } else if (right.kind == VAL_DICT) {
+            res = nova_val_bool(nova_dict_find(right.as.dict_val, left) >= 0);
         } else if (right.kind == VAL_STRING) {
             if (left.kind != VAL_STRING) {
                 runtime_error(eval, expr->line, "'in' on a string requires a string left operand");
@@ -1589,7 +1845,7 @@ static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* 
                 res = nova_val_bool(found);
             }
         } else {
-            runtime_error(eval, expr->line, "'in' requires a list or string on the right");
+            runtime_error(eval, expr->line, "'in' requires a list, dict or string on the right");
         }
     } else if (op == TOK_LT || op == TOK_LTE || op == TOK_GT || op == TOK_GTE) {
         if (left.kind == VAL_NUMBER && right.kind == VAL_NUMBER) {
@@ -1602,7 +1858,28 @@ static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* 
             else if (op == TOK_GT) res = nova_val_bool(a > b);
             else res = nova_val_bool(a >= b);
         } else {
-            runtime_error(eval, expr->line, "Comparison requires numeric operands");
+            /* 문자열 · 리스트도 비교 ("a" < "b", [1, 2] < [1, 3]) */
+            int c = 0;
+            if (compare_sortable_values(left, right, &c)) {
+                res = nova_val_bool(op == TOK_LT ? c < 0 : op == TOK_LTE ? c <= 0 : op == TOK_GT ? c > 0 : c >= 0);
+            } else {
+                runtime_error(eval, expr->line, "Comparison requires two numbers, strings or lists");
+            }
+        }
+    } else if (op == TOK_AMP || op == TOK_PIPE || op == TOK_SHL || op == TOK_SHR) {
+        /* 비트 연산: 정수로 바꿔서 */
+        if (left.kind != VAL_NUMBER || right.kind != VAL_NUMBER ||
+            !isfinite(left.as.number_val) || !isfinite(right.as.number_val)) {
+            runtime_error(eval, expr->line, "Bitwise operators require numbers");
+        } else {
+            long long a = (long long)left.as.number_val, b = (long long)right.as.number_val;
+            if ((op == TOK_SHL || op == TOK_SHR) && (b < 0 || b > 62)) {
+                runtime_error(eval, expr->line, "Shift count must be 0..62");
+            } else {
+                long long r = op == TOK_AMP ? (a & b) : op == TOK_PIPE ? (a | b)
+                            : op == TOK_SHL ? (long long)((unsigned long long)a << b) : (a >> b);
+                res = nova_val_number((double)r);
+            }
         }
     } else if (op == TOK_PLUS) {
         if (left.kind == VAL_NUMBER && right.kind == VAL_NUMBER) {
@@ -1684,7 +1961,7 @@ static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* 
                 else res = nova_val_number(floor(a / b));
             } else if (op == TOK_PERCENT) {
                 if (b == 0.0) runtime_error(eval, expr->line, "Modulo by zero");
-                else res = nova_val_number(fmod(a, b));
+                else res = nova_val_number(nova_mod(a, b));
             } else if (op == TOK_CARET) {
                 res = nova_val_number(pow(a, b));
             }
@@ -1783,9 +2060,10 @@ static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
             runtime_error(eval, line, "Out of memory creating class instance");
             return nova_val_none();
         }
-        const NovaStmt* init_decl = class_find_method(cls, "init", 4);
+        const NovaClass* init_owner = cls;
+        const NovaStmt* init_decl = class_find_method_owner(cls, "init", 4, &init_owner);
         if (init_decl) {
-            NovaValue init_fn = nova_val_func(init_decl, cls->closure ? cls->closure : eval->globals);
+            NovaValue init_fn = nova_val_func(init_decl, init_owner->closure ? init_owner->closure : eval->globals);
             NovaValue bound_init = make_bound_method_value(inst_val, init_fn);
             nova_free_value(&init_fn);
             NovaValue init_ret = call_value_kw_impl(eval, bound_init, argc, argv,
@@ -1929,9 +2207,7 @@ static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
             for (int j = 0; j < param_count; j++) nova_free_value(&bound_vals[j]);
             free(bound_vals);
             free(bound_set);
-            fprintf(stderr, "[line %d] Runtime error: Unexpected keyword argument '%.*s'\n",
-                    line, klen, kname);
-            eval->had_error = 1;
+            runtime_errorf(eval, line, "Unexpected keyword argument '%.*s'", klen, kname);
             return nova_val_none();
         }
 
@@ -1939,9 +2215,7 @@ static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
             for (int j = 0; j < param_count; j++) nova_free_value(&bound_vals[j]);
             free(bound_vals);
             free(bound_set);
-            fprintf(stderr, "[line %d] Runtime error: Multiple values for argument '%.*s'\n",
-                    line, klen, kname);
-            eval->had_error = 1;
+            runtime_errorf(eval, line, "Multiple values for argument '%.*s'", klen, kname);
             return nova_val_none();
         }
 
@@ -1981,9 +2255,7 @@ static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
                 free(bound_set);
                 unregister_global_scope(call_env);
                 nova_env_release(call_env);
-                fprintf(stderr, "[line %d] Runtime error: Missing required argument '%.*s'\n",
-                        line, param_lens[i], params[i]);
-                eval->had_error = 1;
+                runtime_errorf(eval, line, "Missing required argument '%.*s'", param_lens[i], params[i]);
                 return nova_val_none();
             }
         }
@@ -2047,7 +2319,162 @@ NovaValue nova_call_value(NovaEvaluator* eval, NovaValue callee, int argc, const
     return nova_call_value_kw(eval, callee, argc, argv, NULL, NULL, line);
 }
 
+/* 다시 계산해도 부작용이 없는 자리(변수 · a[i] · a.b 조합)인지: 메서드 문법이 원래 자리를 고칠 수 있게 */
+static int is_pure_lvalue(const NovaExpr* e) {
+    if (!e) return 0;
+    if (e->kind == EXPR_VAR) return 1;
+    if (e->kind == EXPR_GET_PROP) return is_pure_lvalue(e->as.prop.target);
+    if (e->kind == EXPR_INDEX) {
+        const NovaExpr* i = e->as.index.index;
+        int simple = i && (i->kind == EXPR_VAR || i->kind == EXPR_LITERAL_NUMBER ||
+                           i->kind == EXPR_LITERAL_STRING || i->kind == EXPR_LITERAL_BOOL);
+        return simple && is_pure_lvalue(e->as.index.target);
+    }
+    return 0;
+}
+
+/* 리스트 · 문자열 · dict · 숫자의 메서드 → 같은 이름의 내장 함수 (첫 인자로 넘김). Python 이름 별칭도 */
+static const char* builtin_method_name(NovaValueKind k, const char* name, int len) {
+    static const char* list_m[] = {"push", "pop", "insert", "remove", "clear", "contains", "index", "find", "count",
+                                   "sort", "sorted", "reverse", "slice", "sum", "min", "max", "unique", "join", "len",
+                                   "get", "map", "filter", "any", "all", "enumerate", "shuffled", "choice", NULL};
+    static const char* str_m[] = {"upper", "lower", "split", "trim", "replace", "find", "index", "count", "starts_with",
+                                  "ends_with", "repeat", "reverse", "slice", "len", "contains", "join", NULL};
+    static const char* dict_m[] = {"keys", "values", "items", "get", "pop", "remove", "clear", "contains", "merge", "len", NULL};
+    static const char* num_m[] = {"abs", "floor", "ceil", "round", "sqrt", "clamp", "sign", NULL};
+    static const struct { const char* from; const char* to; } alias[] = {
+        {"append", "push"}, {"strip", "trim"}, {"startswith", "starts_with"}, {"endswith", "ends_with"},
+        {"has", "contains"}, {NULL, NULL}};
+    for (int i = 0; alias[i].from; i++) {
+        if ((int)strlen(alias[i].from) == len && strncmp(alias[i].from, name, (size_t)len) == 0) {
+            name = alias[i].to;
+            len = (int)strlen(name);
+            break;
+        }
+    }
+    const char** set = k == VAL_LIST ? list_m : k == VAL_STRING ? str_m : k == VAL_DICT ? dict_m : k == VAL_NUMBER ? num_m : NULL;
+    for (int i = 0; set && set[i]; i++) {
+        if ((int)strlen(set[i]) == len && strncmp(set[i], name, (size_t)len) == 0) return set[i];
+    }
+    return NULL;
+}
+
+/* obj.m(args): obj 가 리스트 · 문자열 · dict · 숫자면 m(obj, args) 로 부른다 (push · sort 같은 건 원래 자리를 고친다).
+   객체(instance)면 0 을 돌려서 원래 메서드 호출로 */
+static int try_builtin_method(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr, NovaValue* out) {
+    const NovaExpr* callee = expr->as.call.callee;
+    const NovaExpr* target = callee->as.prop.target;
+    if (target && target->kind == EXPR_SUPER) return 0; /* super().m(...) 는 원래 길로 */
+    int pure = is_pure_lvalue(target);
+    NovaValue tv = eval_expr(eval, env, target);
+    if (eval->had_error) {
+        nova_free_value(&tv);
+        *out = nova_val_none();
+        return 1;
+    }
+    int is_obj = (tv.kind == VAL_INSTANCE || tv.kind == VAL_CLASS);
+    if (is_obj && pure) {
+        nova_free_value(&tv);
+        return 0;
+    }
+    /* 다시 계산하면 안 되는 대상(함수 호출 결과 등)은 임시 변수에 담는다 */
+    NovaEnv* use_env = env;
+    NovaExpr tmp_var;
+    memset(&tmp_var, 0, sizeof tmp_var);
+    tmp_var.kind = EXPR_VAR;
+    tmp_var.line = expr->line;
+    tmp_var.ref_count = 1;
+    tmp_var.as.ident.start = "__method_target";
+    tmp_var.as.ident.length = 15;
+    const NovaExpr* target_e = target;
+    if (!pure) {
+        use_env = nova_env_new(env);
+        if (!use_env) {
+            nova_free_value(&tv);
+            runtime_error(eval, expr->line, "Out of memory");
+            *out = nova_val_none();
+            return 1;
+        }
+        env_set_local(use_env, "__method_target", 15, tv);
+        target_e = &tmp_var;
+    }
+    NovaValueKind kind = tv.kind;
+    nova_free_value(&tv);
+
+    if (is_obj) {
+        /* 객체 메서드: 대상만 임시 변수로 바꿔서 원래 호출 */
+        NovaExpr prop = *callee;
+        prop.as.prop.target = (NovaExpr*)target_e;
+        NovaExpr call = *expr;
+        call.as.call.callee = &prop;
+        *out = eval_call(eval, use_env, &call);
+        nova_env_release(use_env);
+        return 1;
+    }
+
+    const char* bname = builtin_method_name(kind, callee->as.prop.name_start, callee->as.prop.name_length);
+    if (!bname) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "%s has no method '%.*s'", type_name_of_value((NovaValue){.kind = kind}),
+                 callee->as.prop.name_length, callee->as.prop.name_start);
+        runtime_error(eval, expr->line, msg);
+        if (use_env != env) nova_env_release(use_env);
+        *out = nova_val_none();
+        return 1;
+    }
+    int n = expr->as.call.arg_count + 1;
+    NovaExpr** args = (NovaExpr**)calloc((size_t)n, sizeof(NovaExpr*));
+    const char** names = (const char**)calloc((size_t)n, sizeof(char*));
+    int* name_lens = (int*)calloc((size_t)n, sizeof(int));
+    if (!args || !names || !name_lens) {
+        free(args);
+        free((void*)names);
+        free(name_lens);
+        if (use_env != env) nova_env_release(use_env);
+        runtime_error(eval, expr->line, "Out of memory");
+        *out = nova_val_none();
+        return 1;
+    }
+    /* 대상이 두 번째 인자인 함수: "-".join(xs) → join(xs, "-"), xs.map(f) → map(f, xs) */
+    int is_join_str = (kind == VAL_STRING && strcmp(bname, "join") == 0) ||
+                      strcmp(bname, "map") == 0 || strcmp(bname, "filter") == 0;
+    for (int i = 0; i < expr->as.call.arg_count; i++) {
+        args[i + 1] = expr->as.call.args[i];
+        names[i + 1] = expr->as.call.arg_names ? expr->as.call.arg_names[i] : NULL;
+        name_lens[i + 1] = expr->as.call.arg_name_lengths ? expr->as.call.arg_name_lengths[i] : 0;
+    }
+    args[0] = (NovaExpr*)target_e;
+    if (is_join_str && n == 2) {
+        args[0] = args[1];
+        args[1] = (NovaExpr*)target_e;
+    }
+    NovaExpr fn;
+    memset(&fn, 0, sizeof fn);
+    fn.kind = EXPR_VAR;
+    fn.line = expr->line;
+    fn.ref_count = 1;
+    fn.as.ident.start = bname;
+    fn.as.ident.length = (int)strlen(bname);
+    NovaExpr call = *expr;
+    call.as.call.callee = &fn;
+    call.as.call.args = args;
+    call.as.call.arg_names = names;
+    call.as.call.arg_name_lengths = name_lens;
+    call.as.call.arg_count = n;
+    *out = eval_call(eval, use_env, &call);
+    free(args);
+    free((void*)names);
+    free(name_lens);
+    if (use_env != env) nova_env_release(use_env);
+    return 1;
+}
+
 static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr) {
+    /* 메서드 문법: xs.push(1) · s.upper() · d.keys() */
+    if (expr->as.call.callee->kind == EXPR_GET_PROP) {
+        NovaValue r;
+        if (try_builtin_method(eval, env, expr, &r)) return r;
+    }
     /* Built-in: print(...) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 5 &&
@@ -2232,6 +2659,93 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
         return res;
     }
 
+    /* sorted · sort · min · max (key= · reverse=, min/max 는 여러 값도: max(a, b)) */
+    if (expr->as.call.callee->kind == EXPR_VAR) {
+        const char* nm = expr->as.call.callee->as.ident.start;
+        int nl = expr->as.call.callee->as.ident.length;
+        int which = (nl == 6 && strncmp(nm, "sorted", 6) == 0) ? 1 : (nl == 4 && strncmp(nm, "sort", 4) == 0) ? 2
+                  : (nl == 3 && strncmp(nm, "min", 3) == 0) ? 3 : (nl == 3 && strncmp(nm, "max", 3) == 0) ? 4 : 0;
+        if (which) {
+            static const char* names[] = {"", "sorted", "sort", "min", "max"};
+            NovaValue keyfn = nova_val_none();
+            int reverse = 0, npos = 0;
+            NovaValue pos[64];
+            int bad = 0;
+            for (int i = 0; i < expr->as.call.arg_count && !eval->had_error; i++) {
+                const char* an = expr->as.call.arg_names ? expr->as.call.arg_names[i] : NULL;
+                NovaValue v = eval_expr(eval, env, expr->as.call.args[i]);
+                if (eval->had_error) {
+                    nova_free_value(&v);
+                    break;
+                }
+                if (an && strcmp(an, "key") == 0) {
+                    nova_free_value(&keyfn);
+                    keyfn = v;
+                } else if (an && strcmp(an, "reverse") == 0 && which <= 2) {
+                    reverse = is_truthy(v);
+                    nova_free_value(&v);
+                } else if (!an && npos < 64) {
+                    pos[npos++] = v;
+                } else {
+                    nova_free_value(&v);
+                    bad = 1;
+                }
+            }
+            NovaValue res = nova_val_none();
+            if (!eval->had_error) {
+                int many = (which >= 3 && npos >= 2);
+                if (bad || npos == 0 || (!many && npos != 1)) {
+                    char msg[96];
+                    snprintf(msg, sizeof msg, "%s() got unexpected arguments", names[which]);
+                    runtime_error(eval, expr->line, msg);
+                } else if (!many && (pos[0].kind != VAL_LIST || !pos[0].as.list_val)) {
+                    char msg[96];
+                    snprintf(msg, sizeof msg, "%s() requires a list", names[which]);
+                    runtime_error(eval, expr->line, msg);
+                } else {
+                    NovaList* src = many ? NULL : pos[0].as.list_val;
+                    const NovaValue* items = many ? pos : src->items;
+                    int n = many ? npos : src->count;
+                    if (src) nova_list_retain(src); /* key 함수가 원본을 바꿔도 안전 */
+                    if (n == 0 && which >= 3) {
+                        runtime_error(eval, expr->line, which == 3 ? "min() of an empty list" : "max() of an empty list");
+                    } else {
+                        int* order = keyed_order(eval, items, n, keyfn, which == 4 ? 1 : reverse, expr->line, names[which]);
+                        if (order) {
+                            if (which >= 3) {
+                                /* max 는 거꾸로 정렬한 맨 앞 (안정 정렬이라 같은 값이면 먼저 나온 것) */
+                                res = nova_clone_value(items[order[0]]);
+                            } else {
+                                NovaList* out = nova_list_new(n > 0 ? n : 1);
+                                for (int i = 0; out && i < n; i++) nova_list_append(out, items[order[i]]);
+                                if (!out) {
+                                    runtime_error(eval, expr->line, "Out of memory sorting");
+                                } else if (which == 1) {
+                                    res = nova_val_list_take(out);
+                                } else {
+                                    /* sort(list): 원래 리스트를 바꾼다 */
+                                    NovaValue tv = nova_clone_value(pos[0]);
+                                    if (cow_prepare_target(eval, env, expr->as.call.args[0], &tv, expr->line)) {
+                                        NovaList* dst = tv.as.list_val;
+                                        nova_list_clear_items(dst);
+                                        for (int i = 0; i < out->count; i++) nova_list_append(dst, out->items[i]);
+                                    }
+                                    nova_free_value(&tv);
+                                    nova_list_release(out);
+                                }
+                            }
+                            free(order);
+                        }
+                    }
+                    if (src) nova_list_release(src);
+                }
+            }
+            for (int i = 0; i < npos; i++) nova_free_value(&pos[i]);
+            nova_free_value(&keyfn);
+            return res;
+        }
+    }
+
     /* Built-in: sort(list) [CoW] */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 4 &&
@@ -2414,9 +2928,11 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             if (needle.kind != VAL_STRING) {
                 runtime_error(eval, expr->line, "find() on a string requires a string needle");
             } else {
-                res = nova_val_number((double)string_find_bytes(
+                int at = string_find_bytes(
                     target.as.string_val.chars, target.as.string_val.length,
-                    needle.as.string_val.chars, needle.as.string_val.length));
+                    needle.as.string_val.chars, needle.as.string_val.length);
+                /* 바이트 위치 → 글자 위치 */
+                res = nova_val_number(at < 0 ? -1.0 : (double)nova_utf8_count(target.as.string_val.chars, at));
             }
         } else {
             runtime_error(eval, expr->line, "find() first argument must be a list or string");
@@ -2564,10 +3080,12 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
         NovaValue res = nova_val_none();
         if (target.kind == VAL_LIST && target.as.list_val && target.as.list_val->ref_count > 0) {
             res = nova_val_number((double)target.as.list_val->count);
+        } else if (target.kind == VAL_DICT && target.as.dict_val) {
+            res = nova_val_number((double)target.as.dict_val->count);
         } else if (target.kind == VAL_STRING) {
-            res = nova_val_number((double)target.as.string_val.length);
+            res = nova_val_number((double)nova_utf8_count(target.as.string_val.chars, target.as.string_val.length));
         } else {
-            runtime_error(eval, expr->line, "len() requires a list or string");
+            runtime_error(eval, expr->line, "len() requires a list, dict or string");
         }
         nova_free_value(&target);
         return res;
@@ -2614,8 +3132,9 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 3 &&
         strncmp(expr->as.call.callee->as.ident.start, "pop", 3) == 0) {
-        if (expr->as.call.arg_count != 1) {
-            runtime_error(eval, expr->line, "pop() takes exactly 1 argument");
+        int pargc = expr->as.call.arg_count;
+        if (pargc < 1 || pargc > 3) {
+            runtime_error(eval, expr->line, "pop() takes 1 to 3 arguments");
             return nova_val_none();
         }
         NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
@@ -2624,6 +3143,37 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             return nova_val_none();
         }
         NovaValue popped = nova_val_none();
+        if (pargc >= 2) {
+            /* pop(list, i) · pop(dict, key[, 기본값]) */
+            NovaValue key = eval_expr(eval, env, expr->as.call.args[1]);
+            NovaValue dflt = (pargc == 3 && !eval->had_error) ? eval_expr(eval, env, expr->as.call.args[2]) : nova_val_none();
+            if (eval->had_error) {
+                /* 오류 */
+            } else if (target.kind == VAL_DICT && target.as.dict_val) {
+                if (nova_dict_find(target.as.dict_val, key) < 0) {
+                    if (pargc == 3) popped = nova_clone_value(dflt);
+                    else runtime_error(eval, expr->line, "pop(): key not found in dict");
+                } else if (cow_prepare_target(eval, env, expr->as.call.args[0], &target, expr->line)) {
+                    nova_dict_remove(target.as.dict_val, key, &popped);
+                }
+            } else if (target.kind == VAL_LIST && target.as.list_val && pargc == 2 && key.kind == VAL_NUMBER) {
+                long i = 0;
+                if (!resolve_index(target.as.list_val->count, key.as.number_val, &i)) {
+                    runtime_error(eval, expr->line, "pop() index out of range");
+                } else if (cow_prepare_target(eval, env, expr->as.call.args[0], &target, expr->line)) {
+                    NovaList* list = target.as.list_val;
+                    popped = list->items[i];
+                    memmove(&list->items[i], &list->items[i + 1], sizeof(NovaValue) * (size_t)(list->count - i - 1));
+                    list->count--;
+                }
+            } else {
+                runtime_error(eval, expr->line, "pop() requires a list (index) or dict (key)");
+            }
+            nova_free_value(&dflt);
+            nova_free_value(&key);
+            nova_free_value(&target);
+            return popped;
+        }
         if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
             runtime_error(eval, expr->line, "pop() requires a list");
         } else if (target.as.list_val->count <= 0) {
@@ -2657,8 +3207,12 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             nova_free_value(&target);
             return nova_val_none();
         }
-        if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
-            runtime_error(eval, expr->line, "clear() requires a list");
+        if (target.kind == VAL_DICT && target.as.dict_val) {
+            if (cow_prepare_target(eval, env, expr->as.call.args[0], &target, expr->line)) {
+                nova_dict_clear(target.as.dict_val);
+            }
+        } else if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
+            runtime_error(eval, expr->line, "clear() requires a list or dict");
         } else {
             const NovaExpr* arg0 = expr->as.call.args[0];
             if (!cow_prepare_target(eval, env, arg0, &target, expr->line)) {
@@ -2691,8 +3245,10 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             return nova_val_none();
         }
         NovaValue res = nova_val_none();
-        if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
-            runtime_error(eval, expr->line, "contains() first argument must be a list");
+        if (target.kind == VAL_DICT && target.as.dict_val) {
+            res = nova_val_bool(nova_dict_find(target.as.dict_val, item) >= 0);
+        } else if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
+            runtime_error(eval, expr->line, "contains() first argument must be a list or dict");
         } else {
             res = nova_val_bool(list_contains_value(target.as.list_val, item));
         }
@@ -2811,8 +3367,14 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
         }
 
         NovaValue res = nova_val_none();
-        if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
-            runtime_error(eval, expr->line, "remove() first argument must be a list");
+        if (target.kind == VAL_DICT && target.as.dict_val) {
+            /* remove(dict, key): 없으면 아무것도 안 함 */
+            if (nova_dict_find(target.as.dict_val, item) >= 0 &&
+                cow_prepare_target(eval, env, expr->as.call.args[0], &target, expr->line)) {
+                nova_dict_remove(target.as.dict_val, item, NULL);
+            }
+        } else if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
+            runtime_error(eval, expr->line, "remove() first argument must be a list or dict");
         } else {
             const NovaExpr* arg0 = expr->as.call.args[0];
             if (!cow_prepare_target(eval, env, arg0, &target, expr->line)) {
@@ -3348,14 +3910,199 @@ static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
         case EXPR_VAR: {
             NovaValue out;
             if (!env_get_in_eval(eval, env, expr->as.ident.start, expr->as.ident.length, &out)) {
-                fprintf(stderr, "[line %d] Runtime error: Undefined variable '%.*s'\n",
-                        expr->line, expr->as.ident.length, expr->as.ident.start);
-                eval->had_error = 1;
-                eval->caught_error = 1;
-                set_last_error_msg(eval, "Undefined variable");
+                runtime_errorf(eval, expr->line, "Undefined variable '%.*s'", expr->as.ident.length, expr->as.ident.start);
                 return nova_val_none();
             }
             return out;
+        }
+        case EXPR_SUPER:
+            runtime_error(eval, expr->line, "Use super().method(...)");
+            return nova_val_none();
+        case EXPR_LISTCOMP: {
+            NovaValue it = eval_expr(eval, env, expr->as.listcomp.iter);
+            if (eval->had_error) {
+                nova_free_value(&it);
+                return nova_val_none();
+            }
+            /* 도는 대상: 리스트 · dict(키) · 문자열(글자) */
+            NovaList* src = NULL;
+            if (it.kind == VAL_LIST && it.as.list_val) {
+                src = nova_list_retain(it.as.list_val);
+            } else if (it.kind == VAL_DICT && it.as.dict_val) {
+                src = nova_list_new(it.as.dict_val->count + 1);
+                for (int i = 0; src && i < it.as.dict_val->count; i++) nova_list_append(src, it.as.dict_val->keys[i]);
+            } else if (it.kind == VAL_STRING) {
+                const char* cs = it.as.string_val.chars;
+                int bl = it.as.string_val.length;
+                src = nova_list_new(bl + 1);
+                for (int i = 0; src && i < bl;) {
+                    int cl = nova_utf8_char_len(cs, bl, i);
+                    NovaValue ch = nova_val_string_n(cs + i, cl);
+                    nova_list_append(src, ch);
+                    nova_free_value(&ch);
+                    i += cl;
+                }
+            }
+            nova_free_value(&it);
+            if (!src) {
+                runtime_error(eval, expr->line, "List comprehension needs a list, dict or string");
+                return nova_val_none();
+            }
+            /* 반복 변수는 안쪽 범위에 (밖의 같은 이름을 덮어쓰지 않음, Python 3 과 같음) */
+            NovaEnv* scope = nova_env_new(env);
+            NovaList* out = nova_list_new(src->count > 0 ? src->count : 1);
+            int nv = expr->as.listcomp.var_count;
+            for (int i = 0; scope && out && i < src->count && !eval->had_error; i++) {
+                NovaValue item = src->items[i];
+                if (nv == 1) {
+                    env_set_local(scope, expr->as.listcomp.vars[0], expr->as.listcomp.var_lens[0], item);
+                } else if (item.kind == VAL_LIST && item.as.list_val && item.as.list_val->count == nv) {
+                    for (int k = 0; k < nv; k++) {
+                        env_set_local(scope, expr->as.listcomp.vars[k], expr->as.listcomp.var_lens[k], item.as.list_val->items[k]);
+                    }
+                } else {
+                    runtime_error(eval, expr->line, "List comprehension cannot unpack item");
+                    break;
+                }
+                if (expr->as.listcomp.cond) {
+                    NovaValue c = eval_expr(eval, scope, expr->as.listcomp.cond);
+                    int keep = !eval->had_error && is_truthy(c);
+                    nova_free_value(&c);
+                    if (!keep) continue;
+                }
+                NovaValue v = eval_expr(eval, scope, expr->as.listcomp.elem);
+                if (!eval->had_error) nova_list_append(out, v);
+                nova_free_value(&v);
+            }
+            nova_list_release(src);
+            if (scope) nova_env_release(scope);
+            if (!out || !scope || eval->had_error) {
+                if (out) nova_list_release(out);
+                if (!eval->had_error) runtime_error(eval, expr->line, "Out of memory in list comprehension");
+                return nova_val_none();
+            }
+            return nova_val_list_take(out);
+        }
+        case EXPR_FSTRING: {
+            NovaStrBuf sb;
+            nova_sb_init(&sb);
+            for (int i = 0; i < expr->as.fstring.count && !eval->had_error; i++) {
+                NovaValue v = eval_expr(eval, env, expr->as.fstring.parts[i]);
+                if (eval->had_error) {
+                    nova_free_value(&v);
+                    break;
+                }
+                const char* spec = expr->as.fstring.specs[i];
+                if (spec) {
+                    if (!format_with_spec(&sb, v, spec)) {
+                        char msg[160];
+                        snprintf(msg, sizeof msg, "Bad format spec ':%.60s' for a %s", spec, type_name_of_value(v));
+                        runtime_error(eval, expr->line, msg);
+                    }
+                } else {
+                    value_append(&sb, v, 0, 0);
+                }
+                nova_free_value(&v);
+            }
+            int n = 0;
+            char* text = nova_sb_take(&sb, &n);
+            if (eval->had_error || !text) {
+                free(text);
+                if (!eval->had_error) runtime_error(eval, expr->line, "Out of memory in f-string");
+                return nova_val_none();
+            }
+            NovaValue out = nova_val_string_n(text, n);
+            free(text);
+            return out;
+        }
+        case EXPR_SLICE: {
+            NovaValue target = eval_expr(eval, env, expr->as.slice.target);
+            double parts[3] = {0, 0, 1};
+            int given[3] = {0, 0, 0};
+            NovaExpr* pe[3] = {expr->as.slice.start, expr->as.slice.end, expr->as.slice.step};
+            for (int k = 0; k < 3 && !eval->had_error; k++) {
+                if (!pe[k]) continue;
+                NovaValue v = eval_expr(eval, env, pe[k]);
+                if (!eval->had_error && (v.kind != VAL_NUMBER || !isfinite(v.as.number_val))) {
+                    runtime_error(eval, expr->line, "Slice indices must be numbers");
+                }
+                if (!eval->had_error) {
+                    parts[k] = trunc(v.as.number_val);
+                    given[k] = 1;
+                }
+                nova_free_value(&v);
+            }
+            NovaValue res = nova_val_none();
+            if (!eval->had_error) {
+                int is_str = target.kind == VAL_STRING;
+                if (!is_str && (target.kind != VAL_LIST || !target.as.list_val)) {
+                    runtime_error(eval, expr->line, "Slicing requires a list or string");
+                } else if (parts[2] == 0) {
+                    runtime_error(eval, expr->line, "Slice step must not be zero");
+                } else {
+                    const char* chars = is_str ? target.as.string_val.chars : NULL;
+                    int blen = is_str ? target.as.string_val.length : 0;
+                    long n = is_str ? nova_utf8_count(chars, blen) : target.as.list_val->count;
+                    long step = (long)parts[2];
+                    /* Python 과 같은 경계 처리 */
+                    long lo, hi;
+                    long st = given[0] ? (long)parts[0] : (step > 0 ? 0 : n - 1);
+                    long en = given[1] ? (long)parts[1] : (step > 0 ? n : -n - 1);
+                    if (given[0] && st < 0) st += n;
+                    if (given[1] && en < 0) en += n;
+                    if (step > 0) {
+                        lo = st < 0 ? 0 : st > n ? n : st;
+                        hi = en < 0 ? 0 : en > n ? n : en;
+                    } else {
+                        lo = st < -1 ? -1 : st > n - 1 ? n - 1 : st;
+                        hi = en < -1 ? -1 : en > n - 1 ? n - 1 : en;
+                    }
+                    if (is_str) {
+                        NovaStrBuf sb;
+                        nova_sb_init(&sb);
+                        for (long i = lo; step > 0 ? i < hi : i > hi; i += step) {
+                            int at = nova_utf8_offset(chars, blen, (int)i);
+                            nova_sb_append(&sb, chars + at, nova_utf8_char_len(chars, blen, at));
+                        }
+                        int outn = 0;
+                        char* t = nova_sb_take(&sb, &outn);
+                        res = t ? nova_val_string_n(t, outn) : nova_val_none();
+                        free(t);
+                    } else {
+                        NovaList* out = nova_list_new(4);
+                        for (long i = lo; out && (step > 0 ? i < hi : i > hi); i += step) {
+                            nova_list_append(out, target.as.list_val->items[i]);
+                        }
+                        res = out ? nova_val_list_take(out) : nova_val_none();
+                    }
+                }
+            }
+            nova_free_value(&target);
+            return res;
+        }
+        case EXPR_DICT: {
+            NovaDict* d = nova_dict_new();
+            if (!d) {
+                runtime_error(eval, expr->line, "Out of memory allocating dict");
+                return nova_val_none();
+            }
+            for (int i = 0; i + 1 < expr->as.list_literal.count; i += 2) {
+                NovaValue k = eval_expr(eval, env, expr->as.list_literal.items[i]);
+                NovaValue v = eval->had_error ? nova_val_none() : eval_expr(eval, env, expr->as.list_literal.items[i + 1]);
+                if (!eval->had_error && !nova_dict_key_ok(k)) {
+                    runtime_error(eval, expr->line, "Dict keys must be strings, numbers, True/False or None");
+                }
+                if (!eval->had_error && !nova_dict_set(d, k, v)) {
+                    runtime_error(eval, expr->line, "Out of memory in dict");
+                }
+                nova_free_value(&k);
+                nova_free_value(&v);
+                if (eval->had_error) {
+                    nova_dict_release(d);
+                    return nova_val_none();
+                }
+            }
+            return nova_val_dict_take(d);
         }
         case EXPR_LIST: {
             int n = expr->as.list_literal.count;
@@ -3409,20 +4156,36 @@ static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
                         result = nova_clone_value(target.as.list_val->items[idx]);
                     }
                 }
+            } else if (target.kind == VAL_DICT && target.as.dict_val) {
+                NovaValue* hit = nova_dict_get(target.as.dict_val, idx_val);
+                if (hit) {
+                    result = nova_clone_value(*hit);
+                } else {
+                    NovaStrBuf kb;
+                    nova_sb_init(&kb);
+                    nova_sb_append_cstr(&kb, "Key not found in dict: ");
+                    value_append(&kb, idx_val, 1, 0);
+                    char* msg = nova_sb_take(&kb, NULL);
+                    runtime_error(eval, expr->line, msg ? msg : "Key not found in dict");
+                    free(msg);
+                }
             } else if (target.kind == VAL_STRING) {
                 if (idx_val.kind != VAL_NUMBER) {
                     runtime_error(eval, expr->line, "String index must be a number");
                 } else {
                     long idx = 0;
-                    if (!resolve_index(target.as.string_val.length, idx_val.as.number_val, &idx)) {
+                    const char* chars = target.as.string_val.chars;
+                    int blen = target.as.string_val.length;
+                    if (!resolve_index(nova_utf8_count(chars, blen), idx_val.as.number_val, &idx)) {
                         runtime_error(eval, expr->line, "String index out of range");
                     } else {
-                        const char* base = target.as.string_val.chars ? (target.as.string_val.chars + idx) : "";
-                        result = nova_val_string_n(base, 1);
+                        /* 글자 단위 (한글 한 글자 = 3 바이트) */
+                        int at = nova_utf8_offset(chars, blen, (int)idx);
+                        result = nova_val_string_n(chars ? chars + at : "", nova_utf8_char_len(chars, blen, at));
                     }
                 }
             } else {
-                runtime_error(eval, expr->line, "Index operator requires a list or string");
+                runtime_error(eval, expr->line, "Index operator requires a list, dict or string");
             }
 
             nova_free_value(&idx_val);
@@ -3430,12 +4193,66 @@ static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             return result;
         }
         case EXPR_GET_PROP: {
+            if (expr->as.prop.target && expr->as.prop.target->kind == EXPR_SUPER) {
+                /* super().m: 지금 클래스의 부모에서 m 을 찾아 self 에 묶는다 */
+                const NovaExpr* sp = expr->as.prop.target;
+                NovaValue cv = nova_val_none(), sv = nova_val_none(), result = nova_val_none();
+                env_get_in_eval(eval, env, sp->as.super_ref.class_name, sp->as.super_ref.class_len, &cv);
+                env_get_in_eval(eval, env, sp->as.super_ref.self_name, sp->as.super_ref.self_len, &sv);
+                const NovaClass* owner = NULL;
+                const NovaStmt* m = (cv.kind == VAL_CLASS && cv.as.class_val)
+                                        ? class_find_method_owner(cv.as.class_val->base, expr->as.prop.name_start,
+                                                                  expr->as.prop.name_length, &owner)
+                                        : NULL;
+                if (!m || sv.kind != VAL_INSTANCE) {
+                    char msg[160];
+                    snprintf(msg, sizeof msg, "super() has no method '%.*s'", expr->as.prop.name_length, expr->as.prop.name_start);
+                    runtime_error(eval, expr->line, msg);
+                } else {
+                    NovaValue fn = nova_val_func(m, owner->closure ? owner->closure : eval->globals);
+                    result = make_bound_method_value(sv, fn);
+                    nova_free_value(&fn);
+                }
+                nova_free_value(&cv);
+                nova_free_value(&sv);
+                return result;
+            }
             NovaValue target = eval_expr(eval, env, expr->as.prop.target);
             if (eval->had_error) {
                 nova_free_value(&target);
                 return nova_val_none();
             }
             NovaValue result = nova_val_none();
+            if (target.kind == VAL_CLASS && target.as.class_val) {
+                /* Class.method: 묶지 않은 함수 (A.init(self, ...) 처럼 직접 부를 때) */
+                const NovaClass* owner = NULL;
+                const NovaStmt* m = class_find_method_owner(target.as.class_val, expr->as.prop.name_start,
+                                                            expr->as.prop.name_length, &owner);
+                if (m) {
+                    result = nova_val_func(m, owner->closure ? owner->closure : eval->globals);
+                } else {
+                    char msg[160];
+                    snprintf(msg, sizeof msg, "Class has no method '%.*s'", expr->as.prop.name_length, expr->as.prop.name_start);
+                    runtime_error(eval, expr->line, msg);
+                }
+                nova_free_value(&target);
+                return result;
+            }
+            if (target.kind == VAL_DICT && target.as.dict_val) {
+                /* d.name == d["name"] (enum · 설정 dict 용) */
+                NovaValue k = nova_val_string_n(expr->as.prop.name_start, expr->as.prop.name_length);
+                NovaValue* hit = nova_dict_get(target.as.dict_val, k);
+                nova_free_value(&k);
+                if (hit) {
+                    result = nova_clone_value(*hit);
+                } else {
+                    char msg[160];
+                    snprintf(msg, sizeof msg, "Key not found in dict: \"%.*s\"", expr->as.prop.name_length, expr->as.prop.name_start);
+                    runtime_error(eval, expr->line, msg);
+                }
+                nova_free_value(&target);
+                return result;
+            }
             instance_get_prop_or_method(eval, target, expr->as.prop.name_start,
                                         expr->as.prop.name_length, &result, expr->line);
             nova_free_value(&target);
@@ -3449,6 +4266,9 @@ static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             } else if (expr->as.unary.op == TOK_MINUS) {
                 if (right.kind == VAL_NUMBER) res = nova_val_number(-right.as.number_val);
                 else runtime_error(eval, expr->line, "Unary '-' requires a number");
+            } else if (expr->as.unary.op == TOK_TILDE) {
+                if (right.kind == VAL_NUMBER) res = nova_val_number((double)(~(long long)right.as.number_val));
+                else runtime_error(eval, expr->line, "Unary '~' requires a number");
             } else if (expr->as.unary.op == TOK_PLUS) {
                 if (right.kind == VAL_NUMBER) res = nova_val_number(+right.as.number_val);
                 else runtime_error(eval, expr->line, "Unary '+' requires a number");
@@ -3577,6 +4397,7 @@ static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStm
     if (!stmt || eval->had_error) {
         return exec_normal(nova_val_none());
     }
+    eval->current_line = stmt->line;
     /* 무한 루프 방지: 반복문 몸체도 여기를 지나므로 문장 수로 센다 */
     if (eval->max_steps > 0 && ++eval->steps > eval->max_steps) {
         if (!eval->aborted) {
@@ -3661,6 +4482,127 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
             return exec_normal(nova_val_none());
         }
 
+        case STMT_ENUM: {
+            /* enum 은 이름 → 숫자 dict 를 const 로 (Tyre.SOFT · keys(Tyre) · for name in Tyre) */
+            NovaDict* d = nova_dict_new();
+            double next = 0;
+            for (int i = 0; d && i < stmt->as.enum_def.count && !eval->had_error; i++) {
+                NovaValue v = nova_val_number(next);
+                if (stmt->as.enum_def.values[i]) {
+                    nova_free_value(&v);
+                    v = eval_expr(eval, env, stmt->as.enum_def.values[i]);
+                    if (eval->had_error) {
+                        nova_free_value(&v);
+                        break;
+                    }
+                }
+                if (v.kind == VAL_NUMBER) next = v.as.number_val + 1;
+                NovaValue k = nova_val_string_n(stmt->as.enum_def.members[i], stmt->as.enum_def.member_lens[i]);
+                nova_dict_set(d, k, v);
+                nova_free_value(&k);
+                nova_free_value(&v);
+            }
+            if (!d) runtime_error(eval, stmt->line, "Out of memory in enum");
+            if (d && !eval->had_error) {
+                const char* nm = stmt->as.enum_def.name;
+                int nl = stmt->as.enum_def.name_len;
+                NovaEnv* target_env = resolve_target_env_for_name(eval, env, nm, nl);
+                if (!is_const_name(eval, env, nm, nl, stmt->line)) {
+                    NovaValue dv = nova_val_dict_take(d);
+                    env_set_local(target_env, nm, nl, dv);
+                    env_mark_const(target_env, nm, nl);
+                    nova_free_value(&dv);
+                    d = NULL;
+                }
+            }
+            if (d) nova_dict_release(d);
+            return exec_normal(nova_val_none());
+        }
+
+        case STMT_IMPORT:
+            nova_exec_import(eval, stmt->as.import_stmt.path, stmt->line);
+            return exec_normal(nova_val_none());
+
+        case STMT_THROW:
+        case STMT_ASSERT: {
+            NovaValue v = eval_expr(eval, env, stmt->as.throw_stmt.value);
+            if (eval->had_error) {
+                nova_free_value(&v);
+                return exec_normal(nova_val_none());
+            }
+            if (stmt->kind == STMT_ASSERT && is_truthy(v)) {
+                nova_free_value(&v);
+                return exec_normal(nova_val_none());
+            }
+            NovaValue mv = nova_val_none();
+            if (stmt->kind == STMT_ASSERT && stmt->as.throw_stmt.message) {
+                mv = eval_expr(eval, env, stmt->as.throw_stmt.message);
+                if (eval->had_error) {
+                    nova_free_value(&mv);
+                    nova_free_value(&v);
+                    return exec_normal(nova_val_none());
+                }
+            }
+            NovaStrBuf sb;
+            nova_sb_init(&sb);
+            if (stmt->kind == STMT_ASSERT) {
+                nova_sb_append_cstr(&sb, "Assertion failed");
+                if (mv.kind != VAL_NONE) {
+                    nova_sb_append_cstr(&sb, ": ");
+                    value_append(&sb, mv, 0, 0);
+                }
+            } else {
+                value_append(&sb, v, 0, 0); /* throw 값 → 오류 메시지 (catch e 의 e) */
+            }
+            char* msg = nova_sb_take(&sb, NULL);
+            runtime_error(eval, stmt->line, msg ? msg : "Error");
+            free(msg);
+            nova_free_value(&mv);
+            nova_free_value(&v);
+            return exec_normal(nova_val_none());
+        }
+
+        case STMT_MATCH: {
+            NovaValue subj = eval_expr(eval, env, stmt->as.match_stmt.subject);
+            NovaExecResult res = exec_normal(nova_val_none());
+            for (int i = 0; !eval->had_error && i < stmt->as.match_stmt.case_count; i++) {
+                int hit = stmt->as.match_stmt.pattern_counts[i] == 0; /* case _ */
+                for (int k = 0; !hit && !eval->had_error && k < stmt->as.match_stmt.pattern_counts[i]; k++) {
+                    NovaValue pv = eval_expr(eval, env, stmt->as.match_stmt.patterns[i][k]);
+                    hit = !eval->had_error && values_equal(subj, pv);
+                    nova_free_value(&pv);
+                }
+                if (hit) {
+                    res = exec_stmt(eval, env, stmt->as.match_stmt.bodies[i]);
+                    break;
+                }
+            }
+            nova_free_value(&subj);
+            return res;
+        }
+
+        case STMT_MULTI_ASSIGN: {
+            /* 오른쪽을 다 계산한 뒤에 넣는다 → a, b = b, a 가 된다 */
+            NovaValue rhs = eval_expr(eval, env, stmt->as.multi_assign.value);
+            int n = stmt->as.multi_assign.count;
+            if (!eval->had_error) {
+                if (rhs.kind != VAL_LIST || !rhs.as.list_val || rhs.as.list_val->count != n) {
+                    char msg[96];
+                    snprintf(msg, sizeof msg, "Cannot unpack: expected %d values", n);
+                    runtime_error(eval, stmt->line, msg);
+                } else {
+                    for (int k = 0; k < n; k++) {
+                        const char* vn = stmt->as.multi_assign.names[k];
+                        int vl = stmt->as.multi_assign.lens[k];
+                        if (is_const_name(eval, env, vn, vl, stmt->line)) break;
+                        env_set_local(resolve_target_env_for_name(eval, env, vn, vl), vn, vl, rhs.as.list_val->items[k]);
+                    }
+                }
+            }
+            nova_free_value(&rhs);
+            return exec_normal(nova_val_none());
+        }
+
         case STMT_ASSIGN: {
             NovaValue rhs = eval_expr(eval, env, stmt->as.assign.value);
             if (eval->had_error) {
@@ -3670,6 +4612,24 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
 
             NovaEnv* target_env = resolve_target_env_for_name(
                 eval, env, stmt->as.assign.name_start, stmt->as.assign.name_length);
+
+            if (stmt->as.assign.is_const) {
+                /* const NAME = 값: 같은 곳에 이미 있으면 오류 */
+                if (env_find_local(target_env, stmt->as.assign.name_start, stmt->as.assign.name_length) >= 0 &&
+                    env_has_const(target_env, stmt->as.assign.name_start, stmt->as.assign.name_length)) {
+                    is_const_name(eval, env, stmt->as.assign.name_start, stmt->as.assign.name_length, stmt->line);
+                } else {
+                    env_set_local(target_env, stmt->as.assign.name_start, stmt->as.assign.name_length, rhs);
+                    env_mark_const(target_env, stmt->as.assign.name_start, stmt->as.assign.name_length);
+                }
+                nova_free_value(&rhs);
+                return exec_normal(nova_val_none());
+            }
+            if (target_env && target_env->const_count > 0 &&
+                is_const_name(eval, env, stmt->as.assign.name_start, stmt->as.assign.name_length, stmt->line)) {
+                nova_free_value(&rhs);
+                return exec_normal(nova_val_none());
+            }
 
             if (stmt->as.assign.op == TOK_ASSIGN) {
                 env_set_local(target_env, stmt->as.assign.name_start, stmt->as.assign.name_length, rhs);
@@ -3737,8 +4697,32 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
                 return exec_normal(nova_val_none());
             }
 
-            if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
-                runtime_error(eval, stmt->line, "Index assignment requires a list");
+            if (target.kind == VAL_DICT && target.as.dict_val) {
+                /* d[k] = v · d[k] += v */
+                const NovaExpr* t_expr = stmt->as.index_assign.target;
+                if (!nova_dict_key_ok(idx_val)) {
+                    runtime_error(eval, stmt->line, "Dict keys must be strings, numbers, True/False or None");
+                } else if (cow_prepare_target(eval, env, t_expr, &target, stmt->line)) {
+                    NovaDict* d = target.as.dict_val;
+                    if (stmt->as.index_assign.op == TOK_ASSIGN) {
+                        if (!nova_dict_set(d, idx_val, rhs)) runtime_error(eval, stmt->line, "Out of memory in dict");
+                    } else {
+                        NovaValue* cur = nova_dict_get(d, idx_val);
+                        if (!cur) {
+                            runtime_error(eval, stmt->line, "Key not found in dict (compound assignment)");
+                        } else {
+                            NovaValue next_item = nova_val_none();
+                            if (eval_numeric_compound(eval, stmt->as.index_assign.op, *cur, rhs, stmt->line, &next_item)) {
+                                nova_free_value(cur);
+                                *cur = next_item;
+                            } else {
+                                nova_free_value(&next_item);
+                            }
+                        }
+                    }
+                }
+            } else if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
+                runtime_error(eval, stmt->line, "Index assignment requires a list or dict");
             } else if (idx_val.kind != VAL_NUMBER) {
                 runtime_error(eval, stmt->line, "List index must be a number");
             } else {
@@ -3882,13 +4866,26 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
                 it->as.call.callee->as.ident.length == 5 &&
                 strncmp(it->as.call.callee->as.ident.start, "range", 5) == 0 &&
                 it->as.call.arg_count >= 1 && it->as.call.arg_count <= 3 &&
-                !call_has_named_args(it)) {
+                !call_has_named_args(it) && stmt->as.for_stmt.more_count == 0) {
                 return exec_for_lazy_range(eval, env, stmt, it);
             }
             NovaValue iter_val = eval_expr(eval, env, stmt->as.for_stmt.iterable);
             if (eval->had_error) {
                 nova_free_value(&iter_val);
                 return exec_normal(nova_val_none());
+            }
+
+            /* for k in dict: 키를 넣은 순서대로 (돌기 전에 키 목록을 떠 둔다 → 도는 중에 dict 를 바꿔도 안전) */
+            if (iter_val.kind == VAL_DICT && iter_val.as.dict_val) {
+                NovaDict* d = iter_val.as.dict_val;
+                NovaList* ks = nova_list_new(d->count > 0 ? d->count : 1);
+                for (int i = 0; ks && i < d->count; i++) nova_list_append(ks, d->keys[i]);
+                nova_free_value(&iter_val);
+                if (!ks) {
+                    runtime_error(eval, stmt->line, "Out of memory iterating dict");
+                    return exec_normal(nova_val_none());
+                }
+                iter_val = nova_val_list_take(ks);
             }
 
             NovaExecResult final_res = exec_normal(nova_val_none());
@@ -3903,8 +4900,25 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
                     for (int i = 0; i < list->count; i++) {
                         if (eval->had_error) break;
                         NovaValue elem = nova_clone_value(list->items[i]);
-                        env_set_local(loop_var_env, stmt->as.for_stmt.var_start,
-                                      stmt->as.for_stmt.var_length, elem);
+                        if (stmt->as.for_stmt.more_count > 0) {
+                            /* for a, b in [[1, 2], ...] */
+                            int want = stmt->as.for_stmt.more_count + 1;
+                            if (elem.kind != VAL_LIST || !elem.as.list_val || elem.as.list_val->count != want) {
+                                char msg[96];
+                                snprintf(msg, sizeof msg, "for loop expected items with %d values to unpack", want);
+                                runtime_error(eval, stmt->line, msg);
+                                nova_free_value(&elem);
+                                break;
+                            }
+                            for (int k = 0; k < want; k++) {
+                                const char* vn = k == 0 ? stmt->as.for_stmt.var_start : stmt->as.for_stmt.more_vars[k - 1];
+                                int vl = k == 0 ? stmt->as.for_stmt.var_length : stmt->as.for_stmt.more_lens[k - 1];
+                                env_set_local(resolve_target_env_for_name(eval, env, vn, vl), vn, vl, elem.as.list_val->items[k]);
+                            }
+                        } else {
+                            env_set_local(loop_var_env, stmt->as.for_stmt.var_start,
+                                          stmt->as.for_stmt.var_length, elem);
+                        }
                         nova_free_value(&elem);
 
                         NovaExecResult step = exec_stmt(eval, env, stmt->as.for_stmt.body);
@@ -3926,9 +4940,10 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
             } else if (iter_val.kind == VAL_STRING) {
                 const char* chars = iter_val.as.string_val.chars;
                 int len = iter_val.as.string_val.length;
-                for (int i = 0; i < len; i++) {
+                for (int i = 0, cl = 1; i < len; i += cl) {
                     if (eval->had_error) break;
-                    NovaValue ch = nova_val_string_n(chars ? (chars + i) : "", 1);
+                    cl = nova_utf8_char_len(chars, len, i); /* 글자 단위 */
+                    NovaValue ch = nova_val_string_n(chars ? (chars + i) : "", cl);
                     env_set_local(loop_var_env, stmt->as.for_stmt.var_start,
                                   stmt->as.for_stmt.var_length, ch);
                     nova_free_value(&ch);
@@ -3949,7 +4964,7 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
                     nova_free_value(&step.value);
                 }
             } else {
-                runtime_error(eval, stmt->line, "for loop requires a list or string");
+                runtime_error(eval, stmt->line, "for loop requires a list, dict or string");
             }
 
             nova_free_value(&iter_val);
@@ -4052,7 +5067,23 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
         }
 
         case STMT_CLASS_DEF: {
+            NovaClass* base = NULL;
+            if (stmt->as.class_def.base) {
+                NovaValue bv = eval_expr(eval, env, stmt->as.class_def.base);
+                if (!eval->had_error && (bv.kind != VAL_CLASS || !bv.as.class_val)) {
+                    runtime_error(eval, stmt->line, "Base class must be a class");
+                }
+                if (eval->had_error) {
+                    nova_free_value(&bv);
+                    return exec_normal(nova_val_none());
+                }
+                base = bv.as.class_val;
+                base->ref_count++;
+                nova_free_value(&bv);
+            }
             NovaValue cls_val = make_class_value(stmt, env);
+            if (cls_val.kind == VAL_CLASS) cls_val.as.class_val->base = base;
+            else if (base) nova_free_value(&(NovaValue){.kind = VAL_CLASS, .as.class_val = base});
             env_set_local(env, stmt->as.class_def.name_start, stmt->as.class_def.name_length, cls_val);
             nova_free_value(&cls_val);
             return exec_normal(nova_val_none());
@@ -4129,6 +5160,11 @@ void nova_evaluator_init(NovaEvaluator* eval) {
     eval->max_steps = 0;
     eval->steps = 0;
     eval->aborted = 0;
+    eval->current_line = 0;
+    eval->rng_state = 0x9E3779B97F4A7C15ULL;
+    eval->import_dir = NULL;
+    eval->modules = NULL;
+    nova_stdlib_register(eval);
 }
 
 void nova_evaluator_free(NovaEvaluator* eval) {
@@ -4141,6 +5177,15 @@ void nova_evaluator_free(NovaEvaluator* eval) {
     free(eval->last_error_msg);
     eval->last_error_msg = NULL;
     eval->caught_error = 0;
+    free((void*)eval->import_dir);
+    eval->import_dir = NULL;
+    if (eval->modules) {
+        NovaModules* m = (NovaModules*)eval->modules;
+        for (int i = 0; i < m->count; i++) free(m->paths[i]);
+        free(m->paths);
+        free(m);
+        eval->modules = NULL;
+    }
     clear_global_scopes();
     eval->user_data = NULL;
 }
@@ -4165,4 +5210,117 @@ NovaValue nova_eval_program(NovaEvaluator* eval, const NovaProgram* program) {
         }
     }
     return last;
+}
+int nova_values_equal(NovaValue a, NovaValue b) {
+    return values_equal(a, b);
+}
+
+static int env_has_const(const NovaEnv* env, const char* name, int len) {
+    for (int i = 0; env && i < env->const_count; i++) {
+        if ((int)strlen(env->consts[i]) == len && strncmp(env->consts[i], name, (size_t)len) == 0) return 1;
+    }
+    return 0;
+}
+
+/* name 에 값을 넣으려는데 const 면 오류를 내고 1 */
+static int is_const_name(NovaEvaluator* eval, NovaEnv* env, const char* name, int len, int line) {
+    NovaEnv* w = resolve_target_env_for_name(eval, env, name, len);
+    if (!w || w->const_count == 0) return 0; /* 빠른 길: const 가 없는 범위 */
+    if (env_find_local(w, name, len) >= 0 && env_has_const(w, name, len)) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "Cannot change constant '%.*s'", len, name);
+        runtime_error(eval, line, msg);
+        return 1;
+    }
+    return 0;
+}
+
+static void env_mark_const(NovaEnv* env, const char* name, int len) {
+    if (!env || env_has_const(env, name, len)) return;
+    char** c = (char**)realloc(env->consts, sizeof(char*) * (size_t)(env->const_count + 1));
+    if (!c) return;
+    env->consts = c;
+    env->consts[env->const_count] = nova_dup_n(name, len);
+    if (env->consts[env->const_count]) env->const_count++;
+}
+
+/* ---- import "파일.nova" ---- */
+/* 호스트가 정한 폴더(nova_host_set_import_dir) 안의 파일만. 절대 경로 · .. 는 막는다 (모드 스크립트가 아무 파일이나 못 읽게) */
+static void nova_exec_import(NovaEvaluator* eval, const char* path, int line) {
+    if (!eval->import_dir) {
+        runtime_error(eval, line, "import is disabled (the host has not set an import folder)");
+        return;
+    }
+    size_t plen = path ? strlen(path) : 0;
+    int bad = plen == 0 || plen > 200 || path[0] == '/' || path[0] == '\\' ||
+              (plen > 1 && path[1] == ':') || strstr(path, "..") != NULL;
+    if (bad) {
+        runtime_error(eval, line, "import path must be a relative file inside the import folder (no '..')");
+        return;
+    }
+    NovaModules* mods = (NovaModules*)eval->modules;
+    if (!mods) {
+        mods = (NovaModules*)calloc(1, sizeof(NovaModules));
+        if (!mods) {
+            runtime_error(eval, line, "Out of memory");
+            return;
+        }
+        eval->modules = mods;
+    }
+    for (int i = 0; i < mods->count; i++) {
+        if (strcmp(mods->paths[i], path) == 0) return; /* 이미 불러옴 */
+    }
+    size_t dlen = strlen(eval->import_dir);
+    char* full = (char*)malloc(dlen + plen + 2);
+    if (!full) {
+        runtime_error(eval, line, "Out of memory");
+        return;
+    }
+    memcpy(full, eval->import_dir, dlen);
+    full[dlen] = '/';
+    memcpy(full + dlen + 1, path, plen + 1);
+    FILE* fp = fopen(full, "rb");
+    free(full);
+    if (!fp) {
+        char msg[256];
+        snprintf(msg, sizeof msg, "Cannot import '%s' (file not found)", path);
+        runtime_error(eval, line, msg);
+        return;
+    }
+    NovaStrBuf sb;
+    nova_sb_init(&sb);
+    char chunk[4096];
+    size_t got;
+    while ((got = fread(chunk, 1, sizeof chunk, fp)) > 0) {
+        nova_sb_append(&sb, chunk, (int)got);
+        if (sb.len > 8 * 1024 * 1024) break;
+    }
+    fclose(fp);
+    char* src = nova_sb_take(&sb, NULL);
+    if (!src) {
+        runtime_error(eval, line, "Out of memory reading import");
+        return;
+    }
+    /* 먼저 목록에 넣어서 서로 import 해도 무한히 돌지 않게 */
+    char** np = (char**)realloc(mods->paths, sizeof(char*) * (size_t)(mods->count + 1));
+    if (np) {
+        mods->paths = np;
+        mods->paths[mods->count] = nova_dup_n(path, (int)plen);
+        if (mods->paths[mods->count]) mods->count++;
+    }
+    NovaLexer lx;
+    nova_lexer_init(&lx, src);
+    NovaParser ps;
+    nova_parser_init(&ps, &lx);
+    NovaProgram prog = nova_parse_program(&ps);
+    if (ps.had_error) {
+        char msg[256];
+        snprintf(msg, sizeof msg, "Parse error in import '%s'", path);
+        runtime_error(eval, line, msg);
+    } else {
+        NovaValue last = nova_eval_program(eval, &prog);
+        nova_free_value(&last);
+    }
+    nova_free_program(&prog);
+    free(src);
 }

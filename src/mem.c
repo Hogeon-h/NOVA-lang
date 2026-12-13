@@ -14,7 +14,9 @@ static void nova_class_release(NovaClass* cls) {
     free(cls->name);
     nova_env_release(cls->closure);
     if (cls->decl) nova_free_stmt((NovaStmt*)cls->decl);
+    NovaClass* base = cls->base;
     free(cls);
+    nova_class_release(base);
 }
 
 static void nova_instance_release(NovaInstance* inst) {
@@ -136,6 +138,12 @@ NovaValue nova_clone_value(NovaValue src) {
         }
         return out;
     }
+    if (src.kind == VAL_DICT) {
+        NovaValue out = src;
+        out.as.dict_val = nova_dict_retain(src.as.dict_val);
+        if (!out.as.dict_val) out.kind = VAL_NONE;
+        return out;
+    }
     if (src.kind == VAL_FUNC) {
         nova_func_decl_retain(src.as.func_val.decl);
         nova_env_retain(src.as.func_val.closure);
@@ -178,6 +186,9 @@ void nova_free_value(NovaValue* val) {
     } else if (val->kind == VAL_BOUND_METHOD) {
         nova_bound_method_release(val->as.bound_method_val);
         val->as.bound_method_val = NULL;
+    } else if (val->kind == VAL_DICT) {
+        nova_dict_release(val->as.dict_val);
+        val->as.dict_val = NULL;
     }
     val->kind = VAL_NONE;
 }
@@ -326,6 +337,10 @@ void nova_env_clear_entries(NovaEnv* env) {
         nova_free_value(&values[i]);
     }
     free(names);
+    for (int i = 0; i < env->const_count; i++) free(env->consts[i]);
+    free(env->consts);
+    env->consts = NULL;
+    env->const_count = 0;
     free(values);
 }
 

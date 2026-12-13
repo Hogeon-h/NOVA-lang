@@ -128,6 +128,23 @@ int main(int argc, char** argv) {
     nova_host_register_fn(&eval, "spawn_enemy", native_spawn_enemy);
     nova_host_set_number(&eval, "dt", 0.016);
     nova_host_set_step_limit(&eval, max_steps);
+    /* import 는 스크립트가 있는 폴더 기준 */
+    {
+        const char* sp = argv[ai];
+        const char* slash = strrchr(sp, '/');
+        const char* bslash = strrchr(sp, '\\');
+        if (bslash && (!slash || bslash > slash)) slash = bslash;
+        if (slash) {
+            char dir[1024];
+            size_t n = (size_t)(slash - sp);
+            if (n >= sizeof dir) n = sizeof dir - 1;
+            memcpy(dir, sp, n);
+            dir[n] = '\0';
+            nova_host_set_import_dir(&eval, dir);
+        } else {
+            nova_host_set_import_dir(&eval, ".");
+        }
+    }
 
     int exit_code = 0;
 

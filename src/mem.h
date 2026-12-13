@@ -36,4 +36,17 @@ void nova_func_decl_release(const NovaStmt* decl);
 
 void nova_env_try_break_cycle(NovaEnv* env);
 
+/* dict (dict.c) */
+NovaDict* nova_dict_new(void);
+NovaDict* nova_dict_retain(NovaDict* d);
+void nova_dict_release(NovaDict* d);
+void nova_dict_clear(NovaDict* d);
+int nova_dict_key_ok(NovaValue k);
+int nova_dict_find(const NovaDict* d, NovaValue key);
+NovaValue* nova_dict_get(NovaDict* d, NovaValue key);
+int nova_dict_set(NovaDict* d, NovaValue key, NovaValue value);
+int nova_dict_remove(NovaDict* d, NovaValue key, NovaValue* out);
+int nova_dict_detach_for_mutation(NovaDict** dp);
+NovaValue nova_val_dict_take(NovaDict* d);
+
 #endif
