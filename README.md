@@ -32,16 +32,20 @@ Built with **C**, NOVA aims to combine simple syntax with a portable runtime and
 - Mutable variables by default
 - Lexical and enclosing scope lookup
 - Runtime errors for undefined variables
+- `0`, `""`, `[]`, `{}` and `None` are false in conditions (like Python)
 - Comment and whitespace handling
 
 ### 2. Operators and Expressions
 
-- Arithmetic: `+`, `-`, `*`, `/`, `//`, `%`
+- Arithmetic: `+`, `-`, `*`, `/`, `//`, `%` (`%` follows Python: `-7 % 3 == 2`)
 - Exponentiation: `^`
-- Comparison operators
+- Bitwise: `&`, `|`, `~`, `<<`, `>>` (`xor(a, b)` for exclusive or)
+- Comparison operators (numbers, strings and lists: `"a" < "b"`, `[1, 2] < [1, 3]`)
+- Number literals: `42`, `3.14`, `1e20`, `2.5e-3`, `0xff`
 - Logical operators: `and`, `or`, `not`
-- Membership operator: `in`
+- Membership operator: `in` / `not in`
   - Element matching in lists, including nested lists
+  - Key matching in dicts
   - Substring matching in strings
 - Compound assignment: `+=`, `-=`, `*=`, `/=`, `//=`, `%=` (also on list elements and object properties)
 - Ternary conditional expressions:
@@ -74,11 +78,35 @@ numbers[1] += 5
 print(numbers)
 ```
 
+**Dicts**
+
+```python
+setup = {"grip": 1.2, "wing": 5}
+setup["grip"] += 0.1
+setup["notes"] = []
+setup["notes"].push("understeer T3")
+
+for key, value in setup.items():
+    print(key, value)
+
+print(setup.grip, "wing" in setup, setup.get("rake", 0))
+```
+
+- Keys: strings, numbers, `True`/`False`, `None`; insertion order is kept
+- `d[k]`, `d[k] = v`, `d[k] += v`, `d.key` (read), `in`, `for k in d`, `len()`
+- `keys()`, `values()`, `items()`, `get(d, k, default)`, `pop(d, k[, default])`, `remove()`, `clear()`, `merge(a, b)`
+- Copy-on-write like lists, also when nested or stored on objects
+
 **Strings**
 
-- String literals
-- String indexing and slicing
-- String manipulation utilities
+- `"..."`, `'...'` and multi-line `"""..."""` literals
+- Length, indexing, slicing and iteration count characters, not bytes (`len("한글") == 2`)
+- f-strings: `f"P{pos} {gap:+.1f}s"` with format specs `[[fill]align][+][0][width][,][.prec][f e g d % x s]`
+- `format(value, spec)` does the same as `{value:spec}`
+
+**Slices** (lists and strings): `laps[-5:]`, `xs[1:3]`, `xs[::-1]`, `xs[::2]`
+
+**Methods** call the matching built-in: `xs.push(1)`, `xs.sort()`, `s.upper()`, `"-".join(xs)`, `d.keys()`, `(-2.5).abs()`. In-place ones (`push`, `pop`, `sort`, `remove`, `clear`, `insert`) change the original list or dict, also when it is a property or a nested item.
 
 ### 4. Built-in Functions
 
@@ -92,13 +120,27 @@ print(numbers)
 
 **Type Conversion and Mathematics**
 
-`type()`, `str()`, `num()`, `abs()`, `floor()`, `ceil()`, `round(n)` / `round(n, digits)`, `xor(a, b)`
+`type()`, `str()`, `num()`, `abs()`, `floor()`, `ceil()`, `round(n)` / `round(n, digits)`, `xor(a, b)`, `sqrt()`, `sin()`, `cos()`, `tan()`, `asin()`, `acos()`, `atan()`, `atan2()`, `exp()`, `log(x[, base])`, `log10()`, `pow()`, `hypot()`, `clamp(x, lo, hi)`, `lerp(a, b, t)`, `sign()`, `deg()`, `rad()`, constants `pi`, `e`, `inf`
+
+Numbers print in the shortest exact form (`1234.5678`, `0.30000000000000004`).
+
+**Sorting and Functional Helpers**
+
+- `sorted(xs, key=..., reverse=True)`, `sort(xs, key=..., reverse=True)`, `min/max(xs, key=...)`, `min(a, b, c)`, `max(a, b, c)`
+- `map(f, xs)`, `filter(f, xs)`, `any(xs)`, `all(xs)`, `zip(a, b)`, `enumerate(xs[, start])`
+- List comprehensions: `[c.name for c in cars if c.pit_stops == 0]`
+
+**Random** (deterministic per evaluator, so replays and multiplayer match)
+
+`random()`, `randint(a, b)`, `uniform(a, b)`, `choice(xs)`, `shuffled(xs)`, `seed(n)`; hosts call `nova_host_set_seed(&eval, race_seed)`
 
 ### 5. Control Flow
 
 - `if`, `elif`, `else`
 - `while` loops
-- `for ... in` loops over lists and strings
+- `for ... in` loops over lists, dicts (keys) and strings (characters)
+- Unpacking: `for i, x in enumerate(xs)`, `for k, v in d.items()`, `a, b = b, a`, `lo, hi = min_max(xs)` with `return lo, hi`
+- `match value:` / `case 1 | 2:` / `case "a", "b":` / `case Tyre.SOFT:` / `case _:`
 - Numeric loops: `for i in range(n)`, `for i in range(a, b, step)`, `for i in 1 to 10` (inclusive). `for ... in range(...)` counts without building a list, so huge ranges use no memory; `range()` used as a value is limited to 10 million items
 - `break`
 - `continue`
@@ -169,6 +211,39 @@ print(car.boost(10))
 - Methods receive the instance as their first parameter (`self`)
 - Instances are shared by reference (`b = a` points to the same object)
 
+**Inheritance**
+
+```python
+class F1Car(Car):
+    make init(self, name, drs):
+        super().init(name)
+        self.drs = drs
+
+print(isinstance(F1Car("ORN", True), Car))
+```
+
+- Methods and `init` are found through the base classes; `super().method(...)` calls the parent's version
+- `Car.method(obj, ...)` calls a method directly
+
+**Constants and Enums**
+
+```python
+const MAX_LAPS = 70
+
+enum Tyre:
+    SOFT
+    MEDIUM
+    HARD = 10
+
+print(Tyre.SOFT, Tyre.HARD, keys(Tyre))   # 0 10 ["SOFT", "MEDIUM", "HARD"]
+```
+
+Changing a constant is an error. An enum is a constant dict, so `Tyre.SOFT`, `Tyre["SOFT"]` and `for name in Tyre` work.
+
+**Modules**
+
+`import "helpers.nova"` runs another file once and makes its functions and values available. Files are only read from the folder the host allows (`nova_host_set_import_dir`, off by default; the CLI uses the script's folder), and absolute paths or `..` are rejected.
+
 **Error Handling**
 
 ```python
@@ -178,6 +253,8 @@ catch err:
     print("failed:", err)
 ```
 
+- `throw value` raises an error whose message is the value as text
+- `assert condition, "message"`
 - `catch` may omit the variable name
 - The variable holds the error message as a string
 - Errors raised inside `try` are not printed to stderr
@@ -218,6 +295,8 @@ Current integration capabilities include:
 
 Each host call (`nova_host_eval_string`, `nova_host_eval_file`, `nova_host_call_func`) starts with a clean error state, so a script error in one frame does not block later calls. The last error message stays available in `eval->last_error_msg`.
 
+Other host settings: `nova_host_set_seed(&eval, seed)` for `random()`, `nova_host_set_import_dir(&eval, dir)` to allow `import`.
+
 Call `nova_host_set_step_limit(&eval, n)` to cap how many statements one host call may run (`0` = unlimited, the default). A script that loops forever then stops with `Step limit exceeded (possible infinite loop)`, which `try`/`catch` cannot swallow, so a bad script cannot freeze the host. The CLI accepts the same limit: `nova --max-steps 1000000 script.nova`.
 
 The recursion guard defaults to 512 KB of C stack (half of the default 1 MB Windows thread stack). Hosts that run scripts on a bigger stack can raise it at compile time with `-DNOVA_MAX_STACK_BYTES=...`.
@@ -243,7 +322,6 @@ The following features are under consideration or planned for future development
 
 ### Error Handling
 
-- Raising errors from scripts (`throw`)
 - Error type definitions
 
 Language design decisions may change as development progresses.

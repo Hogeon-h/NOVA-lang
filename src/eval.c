@@ -14,6 +14,7 @@ typedef struct {
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +48,7 @@ static int env_get_raw(const NovaEnv* env, const char* name, int len, NovaValue*
 static int env_get_in_eval(const NovaEvaluator* eval, const NovaEnv* env,
                            const char* name, int len, NovaValue* out);
 static void runtime_error(NovaEvaluator* eval, int line, const char* msg);
+static void runtime_errorf(NovaEvaluator* eval, int line, const char* fmt, ...);
 static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr);
 #if defined(_MSC_VER)
 #define NOVA_NOINLINE __declspec(noinline)
@@ -203,8 +205,7 @@ static int instance_get_prop_or_method(NovaEvaluator* eval, NovaValue target,
         nova_free_value(&fn_val);
         return 1;
     }
-    fprintf(stderr, "[line %d] Runtime error: Undefined property '%.*s'\n", line, len, name);
-    eval->had_error = 1;
+    runtime_errorf(eval, line, "Undefined property '%.*s'", len, name);
     return 0;
 }
 
@@ -1145,6 +1146,15 @@ static void runtime_error(NovaEvaluator* eval, int line, const char* msg) {
     if (eval->try_depth <= 0 || eval->aborted) { /* try 안에서 잡힐 오류는 화면에 안 찍는다 (단계 한도는 못 잡으니 찍음) */
         fprintf(stderr, "[line %d] Runtime error: %s\n", line, msg);
     }
+}
+
+static void runtime_errorf(NovaEvaluator* eval, int line, const char* fmt, ...) {
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    runtime_error(eval, line, msg);
 }
 
 static int values_equal(NovaValue a, NovaValue b) {
@@ -2197,9 +2207,7 @@ static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
             for (int j = 0; j < param_count; j++) nova_free_value(&bound_vals[j]);
             free(bound_vals);
             free(bound_set);
-            fprintf(stderr, "[line %d] Runtime error: Unexpected keyword argument '%.*s'\n",
-                    line, klen, kname);
-            eval->had_error = 1;
+            runtime_errorf(eval, line, "Unexpected keyword argument '%.*s'", klen, kname);
             return nova_val_none();
         }
 
@@ -2207,9 +2215,7 @@ static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
             for (int j = 0; j < param_count; j++) nova_free_value(&bound_vals[j]);
             free(bound_vals);
             free(bound_set);
-            fprintf(stderr, "[line %d] Runtime error: Multiple values for argument '%.*s'\n",
-                    line, klen, kname);
-            eval->had_error = 1;
+            runtime_errorf(eval, line, "Multiple values for argument '%.*s'", klen, kname);
             return nova_val_none();
         }
 
@@ -2249,9 +2255,7 @@ static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
                 free(bound_set);
                 unregister_global_scope(call_env);
                 nova_env_release(call_env);
-                fprintf(stderr, "[line %d] Runtime error: Missing required argument '%.*s'\n",
-                        line, param_lens[i], params[i]);
-                eval->had_error = 1;
+                runtime_errorf(eval, line, "Missing required argument '%.*s'", param_lens[i], params[i]);
                 return nova_val_none();
             }
         }
@@ -3906,11 +3910,7 @@ static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
         case EXPR_VAR: {
             NovaValue out;
             if (!env_get_in_eval(eval, env, expr->as.ident.start, expr->as.ident.length, &out)) {
-                fprintf(stderr, "[line %d] Runtime error: Undefined variable '%.*s'\n",
-                        expr->line, expr->as.ident.length, expr->as.ident.start);
-                eval->had_error = 1;
-                eval->caught_error = 1;
-                set_last_error_msg(eval, "Undefined variable");
+                runtime_errorf(eval, expr->line, "Undefined variable '%.*s'", expr->as.ident.length, expr->as.ident.start);
                 return nova_val_none();
             }
             return out;
@@ -4625,7 +4625,8 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
                 nova_free_value(&rhs);
                 return exec_normal(nova_val_none());
             }
-            if (is_const_name(eval, env, stmt->as.assign.name_start, stmt->as.assign.name_length, stmt->line)) {
+            if (target_env && target_env->const_count > 0 &&
+                is_const_name(eval, env, stmt->as.assign.name_start, stmt->as.assign.name_length, stmt->line)) {
                 nova_free_value(&rhs);
                 return exec_normal(nova_val_none());
             }
@@ -5224,7 +5225,8 @@ static int env_has_const(const NovaEnv* env, const char* name, int len) {
 /* name 에 값을 넣으려는데 const 면 오류를 내고 1 */
 static int is_const_name(NovaEvaluator* eval, NovaEnv* env, const char* name, int len, int line) {
     NovaEnv* w = resolve_target_env_for_name(eval, env, name, len);
-    if (w && env_find_local(w, name, len) >= 0 && env_has_const(w, name, len)) {
+    if (!w || w->const_count == 0) return 0; /* 빠른 길: const 가 없는 범위 */
+    if (env_find_local(w, name, len) >= 0 && env_has_const(w, name, len)) {
         char msg[160];
         snprintf(msg, sizeof msg, "Cannot change constant '%.*s'", len, name);
         runtime_error(eval, line, msg);
