@@ -136,6 +136,12 @@ NovaValue nova_clone_value(NovaValue src) {
         }
         return out;
     }
+    if (src.kind == VAL_DICT) {
+        NovaValue out = src;
+        out.as.dict_val = nova_dict_retain(src.as.dict_val);
+        if (!out.as.dict_val) out.kind = VAL_NONE;
+        return out;
+    }
     if (src.kind == VAL_FUNC) {
         nova_func_decl_retain(src.as.func_val.decl);
         nova_env_retain(src.as.func_val.closure);
@@ -178,6 +184,9 @@ void nova_free_value(NovaValue* val) {
     } else if (val->kind == VAL_BOUND_METHOD) {
         nova_bound_method_release(val->as.bound_method_val);
         val->as.bound_method_val = NULL;
+    } else if (val->kind == VAL_DICT) {
+        nova_dict_release(val->as.dict_val);
+        val->as.dict_val = NULL;
     }
     val->kind = VAL_NONE;
 }

@@ -14,7 +14,8 @@ typedef enum {
     VAL_NATIVE_FUNC,
     VAL_CLASS,
     VAL_INSTANCE,
-    VAL_BOUND_METHOD
+    VAL_BOUND_METHOD,
+    VAL_DICT /* 맨 뒤에 추가: 앞의 번호는 호스트(GRIDLINE 등)가 쓰니 바꾸지 않는다 */
 } NovaValueKind;
 
 typedef struct NovaEnv NovaEnv;
@@ -24,6 +25,7 @@ typedef struct NovaList NovaList;
 typedef struct NovaClass NovaClass;
 typedef struct NovaInstance NovaInstance;
 typedef struct NovaBoundMethod NovaBoundMethod;
+typedef struct NovaDict NovaDict;
 
 typedef NovaValue (*NovaNativeFn)(NovaEvaluator* eval, int argc, const NovaValue* argv, void* user_data);
 
@@ -31,6 +33,17 @@ struct NovaList {
     NovaValue* items;
     int count;
     int capacity;
+    int ref_count;
+};
+
+/* dict: 넣은 순서를 지키는 해시 테이블. 키는 문자열 · 숫자 · True/False · None */
+struct NovaDict {
+    NovaValue* keys;
+    NovaValue* values;
+    int count;
+    int capacity;
+    int* index;      /* 해시 칸 → 항목 번호 (-1 = 빈 칸), 크기 index_cap (2 의 거듭제곱) */
+    int index_cap;
     int ref_count;
 };
 
@@ -68,6 +81,7 @@ struct NovaValue {
         NovaClass* class_val;
         NovaInstance* instance_val;
         NovaBoundMethod* bound_method_val;
+        NovaDict* dict_val;
     } as;
 };
 

@@ -235,6 +235,15 @@ static int handle_line_start(NovaLexer* lexer, NovaToken* out_token) {
 }
 
 static NovaToken scan_number(NovaLexer* lexer, const char* start, int line) {
+    /* 16 진수 0xff (파서의 strtod 가 0x 를 읽는다) */
+    if (start[0] == '0' && !is_at_end(lexer) && (peek(lexer) == 'x' || peek(lexer) == 'X') &&
+        isxdigit((unsigned char)peek_next(lexer))) {
+        advance(lexer);
+        while (!is_at_end(lexer) && isxdigit((unsigned char)peek(lexer))) {
+            advance(lexer);
+        }
+        return make_token(lexer, TOK_NUMBER, start, line);
+    }
     while (!is_at_end(lexer) && isdigit((unsigned char)peek(lexer))) {
         advance(lexer);
     }
@@ -243,6 +252,18 @@ static NovaToken scan_number(NovaLexer* lexer, const char* start, int line) {
         advance(lexer);
         while (!is_at_end(lexer) && isdigit((unsigned char)peek(lexer))) {
             advance(lexer);
+        }
+    }
+
+    /* 지수 표기 1e20 · 2.5E-3 */
+    if (!is_at_end(lexer) && (peek(lexer) == 'e' || peek(lexer) == 'E')) {
+        int save = lexer->current;
+        advance(lexer);
+        if (!is_at_end(lexer) && (peek(lexer) == '+' || peek(lexer) == '-')) advance(lexer);
+        if (!is_at_end(lexer) && isdigit((unsigned char)peek(lexer))) {
+            while (!is_at_end(lexer) && isdigit((unsigned char)peek(lexer))) advance(lexer);
+        } else {
+            lexer->current = save; /* 1e 뒤에 숫자가 없으면 지수가 아님 */
         }
     }
 

@@ -85,6 +85,13 @@ t("lazy_range_step", 'r = []\nfor i in range(10, 0, -3):\n    push(r, i)\nprint(
 t("lazy_range_return", 'make f():\n    for i in range(100):\n        if i == 7:\n            return i\nprint(f())', "7")
 t("range_list_cap", 'x = range(1000000000)', None, "too large")
 t("range_list_ok", 'print(range(3), len(range(0, 10, 2)))', "[0, 1, 2] 5")
+t("utf8_len_index", 's = "한글abc"\nprint(len(s), s[0], s[1], s[-1])', "5 한 글 c")
+t("utf8_slice_find_rev", 's = "한글abc"\nprint(slice(s, 1, 3), reverse(s), find(s, "a"), find(s, "글"))', "글a cba글한 2 1")
+t("utf8_for", 'for c in "가나":\n    print(c)', "가\n나")
+t("num_precision", 'print(0.1 + 0.2, 1234.5678, 10 / 3, 83.456, str(1.25), -0.0)', "0.30000000000000004 1234.5678 3.3333333333333335 83.456 1.25 0")
+t("num_literals", 'print(0xff, 1e3, 2.5e-3, 1E2)', "255 1000 0.0025 100")
+t("mod_python", 'print(-7 % 3, 7 % -3, -7.5 % 2, -10 % 360)\nx = -7\nx %= 3\nprint(x)', "2 -2 0.5 350\n2")
+t("empty_list_falsy", 'print([] or "e", [1] or "e")', "e [1]")
 fails = 0
 for name, code, expect, err, args in T:
     p = os.path.join(TMP, f"{name}.nova")
