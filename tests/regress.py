@@ -75,6 +75,8 @@ t("lambda_default", 'f = lambda x, y=2: x * y\nprint(f(3), f(3, 3))', "6 9")
 t("lambda_escape_loop", 'fs = []\nfor i in range(3):\n    push(fs, lambda x: x + 1)\nprint(fs[2](1))', "2")
 t("class_escape", 'make mk():\n    class Q:\n        make init(self, v):\n            self.v = v\n    return Q\nQ = mk()\nprint(Q(4).v)', "4")
 
+t("multiline_call", 'make f(a, b, c=3):\n    return a + b + c\nx = f(1,\n      2,\n      c=10)\nprint(x)\nl = [\n    1,\n    2,  # c\n\n    3,\n]\nprint(l)\nif x > 1:\n    print(f(1,\n        1))\n    print("in")\ns = ("a" +\n  "b")\nprint(s)', "13\n[1, 2, 3]\n5\nin\nab")
+t("multiline_unclosed", 'x = (1 +\n', None, "Parse error")
 fails = 0
 for name, code, expect, err in T:
     p = os.path.join(TMP, f"{name}.nova")
