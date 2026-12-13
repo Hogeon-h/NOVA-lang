@@ -17,7 +17,8 @@ typedef enum {
     EXPR_CHAINED_CMP,
     EXPR_CALL,
     EXPR_TERNARY,
-    EXPR_LAMBDA
+    EXPR_LAMBDA,
+    EXPR_DICT /* list_literal.items 에 키, 값, 키, 값 … */
 } NovaExprKind;
 
 typedef struct NovaExpr NovaExpr;

@@ -112,6 +112,10 @@ struct NovaEvaluator {
     long long max_steps;    /* 호스트 호출 한 번에 실행할 수 있는 문장 수 (0 = 무제한). 무한 루프 방지 */
     long long steps;        /* 이번 호스트 호출에서 실행한 문장 수 */
     int aborted;            /* 단계 한도를 넘어 멈춤: try 로 잡을 수 없다 */
+    int current_line;       /* 지금 실행 중인 줄 (네이티브 함수 오류 메시지용) */
+    unsigned long long rng_state; /* random() 상태. 같은 시드 → 같은 결과 (리플레이 · 멀티플레이) */
+    const char* import_dir; /* import 기준 폴더 (NULL 이면 import 끔) */
+    void* modules;          /* 불러온 import 파일 (중복 방지 · 해제용) */
 };
 
 /* Evaluator lifecycle & execution */
@@ -119,6 +123,10 @@ void nova_evaluator_init(NovaEvaluator* eval);
 void nova_evaluator_free(NovaEvaluator* eval);
 NovaValue nova_eval_program(NovaEvaluator* eval, const NovaProgram* program);
 NovaValue nova_call_value(NovaEvaluator* eval, NovaValue callee, int argc, const NovaValue* argv, int line);
+/* 네이티브 함수에서 NOVA 오류를 낸다 (try 로 잡을 수 있음) */
+void nova_raise(NovaEvaluator* eval, const char* msg);
+/* 표준 라이브러리 (stdlib.c): nova_evaluator_init 이 부른다 */
+void nova_stdlib_register(NovaEvaluator* eval);
 NovaValue nova_call_value_kw(NovaEvaluator* eval, NovaValue callee,
                              int argc, const NovaValue* argv,
                              const char* const* arg_names,

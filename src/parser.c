@@ -167,7 +167,7 @@ static int next_grown_capacity(int current_cap, int initial_cap) {
 }
 
 static void list_expr_add_item(NovaParser* parser, NovaExpr* list_expr, NovaExpr* item) {
-    if (!list_expr || list_expr->kind != EXPR_LIST) {
+    if (!list_expr || (list_expr->kind != EXPR_LIST && list_expr->kind != EXPR_DICT)) {
         free_expr(item);
         return;
     }
@@ -1020,6 +1020,40 @@ static NovaExpr* parse_primary(NovaParser* parser) {
         return expr;
     }
 
+    if (match_tok(parser, TOK_LBRACE)) {
+        /* dict: {키: 값, ...} (마지막 쉼표 · 여러 줄 가능) */
+        int line = parser->previous.line;
+        NovaExpr* d = new_list_expr(line);
+        if (!d) {
+            parser->had_error = 1;
+            return NULL;
+        }
+        d->kind = EXPR_DICT;
+        while (!check(parser, TOK_RBRACE) && !parser->had_error) {
+            NovaExpr* k = parse_expr(parser);
+            if (!k || parser->had_error) {
+                free_expr(k);
+                break;
+            }
+            list_expr_add_item(parser, d, k);
+            consume(parser, TOK_COLON, "Expected ':' after dict key");
+            if (parser->had_error) break;
+            NovaExpr* v = parse_expr(parser);
+            if (!v || parser->had_error) {
+                free_expr(v);
+                break;
+            }
+            list_expr_add_item(parser, d, v);
+            if (!match_tok(parser, TOK_COMMA)) break;
+        }
+        if (!parser->had_error) consume(parser, TOK_RBRACE, "Expected '}' after dict");
+        if (parser->had_error) {
+            free_expr(d);
+            return NULL;
+        }
+        return d;
+    }
+
     if (match_tok(parser, TOK_LBRACKET)) {
         int line = parser->previous.line;
         NovaExpr* list_expr = new_list_expr(line);
@@ -1755,6 +1789,9 @@ static void print_expr(const NovaExpr* expr) {
         case EXPR_VAR:
             printf("%.*s", expr->as.ident.length, expr->as.ident.start);
             break;
+        case EXPR_DICT:
+            printf("{...}");
+            break;
         case EXPR_LIST:
             printf("[");
             for (int i = 0; i < expr->as.list_literal.count; i++) {
@@ -1993,6 +2030,7 @@ static void free_expr(NovaExpr* expr) {
             expr->as.ident.length = 0;
             break;
         case EXPR_LIST:
+        case EXPR_DICT:
             for (int i = 0; i < expr->as.list_literal.count; i++) {
                 free_expr(expr->as.list_literal.items[i]);
             }

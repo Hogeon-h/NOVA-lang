@@ -1,0 +1,403 @@
+/* NOVA 표준 라이브러리: 네이티브 함수로 전역에 등록된다 (스크립트에서 같은 이름을 만들면 가려짐)
+   - dict: keys · values · items · get · merge
+   - 수학: sqrt sin cos tan asin acos atan atan2 exp log log10 pow hypot clamp lerp sign deg rad, pi · e · inf
+   - 난수 (시드 고정, 리플레이 · 멀티플레이에서 같은 결과): random randint uniform choice shuffled seed
+   - 목록: map filter any all zip enumerate */
+#include "eval.h"
+#include "mem.h"
+#include "nova_host.h"
+#include "nstr.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+#ifndef M_E
+#define M_E 2.71828182845904523536
+#endif
+
+char* nova_value_to_text(NovaValue v, int quoted, int* out_len);
+int nova_values_equal(NovaValue a, NovaValue b);
+int nova_is_truthy(NovaValue v);
+
+static NovaValue fail(NovaEvaluator* eval, const char* msg) {
+    nova_raise(eval, msg);
+    return nova_val_none();
+}
+
+static int want_args(NovaEvaluator* eval, int argc, int lo, int hi, const char* msg) {
+    if (argc < lo || argc > hi) {
+        nova_raise(eval, msg);
+        return 0;
+    }
+    return 1;
+}
+
+static int num_arg(NovaEvaluator* eval, const NovaValue* argv, int i, double* out, const char* msg) {
+    if (argv[i].kind != VAL_NUMBER) {
+        nova_raise(eval, msg);
+        return 0;
+    }
+    *out = argv[i].as.number_val;
+    return 1;
+}
+
+/* ---------------- dict ---------------- */
+
+static NovaValue dict_list(NovaEvaluator* eval, int argc, const NovaValue* argv, int which, const char* name) {
+    char msg[64];
+    snprintf(msg, sizeof msg, "%s() requires a dict", name);
+    if (argc != 1 || argv[0].kind != VAL_DICT || !argv[0].as.dict_val) return fail(eval, msg);
+    NovaDict* d = argv[0].as.dict_val;
+    NovaList* out = nova_list_new(d->count > 0 ? d->count : 1);
+    if (!out) return fail(eval, "Out of memory");
+    for (int i = 0; i < d->count; i++) {
+        if (which == 0) {
+            nova_list_append(out, d->keys[i]);
+        } else if (which == 1) {
+            nova_list_append(out, d->values[i]);
+        } else {
+            NovaList* pair = nova_list_new(2);
+            if (!pair) break;
+            nova_list_append(pair, d->keys[i]);
+            nova_list_append(pair, d->values[i]);
+            NovaValue pv = nova_val_list_take(pair);
+            nova_list_append(out, pv);
+            nova_free_value(&pv);
+        }
+    }
+    return nova_val_list_take(out);
+}
+
+static NovaValue n_keys(NovaEvaluator* e, int c, const NovaValue* a, void* u) { (void)u; return dict_list(e, c, a, 0, "keys"); }
+static NovaValue n_values(NovaEvaluator* e, int c, const NovaValue* a, void* u) { (void)u; return dict_list(e, c, a, 1, "values"); }
+static NovaValue n_items(NovaEvaluator* e, int c, const NovaValue* a, void* u) { (void)u; return dict_list(e, c, a, 2, "items"); }
+
+/* get(dict, key[, 기본값]) · get(list, i[, 기본값]) */
+static NovaValue n_get(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    if (!want_args(eval, argc, 2, 3, "get() takes 2 or 3 arguments")) return nova_val_none();
+    NovaValue dflt = argc == 3 ? argv[2] : nova_val_none();
+    if (argv[0].kind == VAL_DICT && argv[0].as.dict_val) {
+        NovaValue* hit = nova_dict_get(argv[0].as.dict_val, argv[1]);
+        return nova_clone_value(hit ? *hit : dflt);
+    }
+    if (argv[0].kind == VAL_LIST && argv[0].as.list_val && argv[1].kind == VAL_NUMBER) {
+        NovaList* l = argv[0].as.list_val;
+        double i = trunc(argv[1].as.number_val);
+        if (i < 0) i += l->count;
+        if (i >= 0 && i < l->count) return nova_clone_value(l->items[(int)i]);
+        return nova_clone_value(dflt);
+    }
+    return fail(eval, "get() requires a dict or list");
+}
+
+/* merge(a, b): a 에 b 를 덮어쓴 새 dict */
+static NovaValue n_merge(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    if (argc < 1) return fail(eval, "merge() requires dicts");
+    NovaDict* out = nova_dict_new();
+    if (!out) return fail(eval, "Out of memory");
+    for (int k = 0; k < argc; k++) {
+        if (argv[k].kind != VAL_DICT || !argv[k].as.dict_val) {
+            nova_dict_release(out);
+            return fail(eval, "merge() requires dicts");
+        }
+        NovaDict* d = argv[k].as.dict_val;
+        for (int i = 0; i < d->count; i++) nova_dict_set(out, d->keys[i], d->values[i]);
+    }
+    return nova_val_dict_take(out);
+}
+
+/* ---------------- 수학 ---------------- */
+
+#define MATH1(fname, expr_)                                                                  \
+    static NovaValue n_##fname(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) { \
+        (void)u;                                                                             \
+        double x;                                                                            \
+        if (argc != 1 || !num_arg(eval, argv, 0, &x, #fname "() requires a number"))         \
+            return argc != 1 ? fail(eval, #fname "() takes 1 argument") : nova_val_none();   \
+        return nova_val_number(expr_);                                                       \
+    }
+
+MATH1(sin, sin(x))
+MATH1(cos, cos(x))
+MATH1(tan, tan(x))
+MATH1(asin, asin(x))
+MATH1(acos, acos(x))
+MATH1(atan, atan(x))
+MATH1(exp, exp(x))
+MATH1(log10, log10(x))
+MATH1(sign, (x > 0) - (x < 0))
+MATH1(deg, x * 180.0 / M_PI)
+MATH1(rad, x * M_PI / 180.0)
+
+static NovaValue n_sqrt(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    double x;
+    if (argc != 1) return fail(eval, "sqrt() takes 1 argument");
+    if (!num_arg(eval, argv, 0, &x, "sqrt() requires a number")) return nova_val_none();
+    if (x < 0) return fail(eval, "sqrt() of a negative number");
+    return nova_val_number(sqrt(x));
+}
+
+static NovaValue n_log(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    double x, b = M_E;
+    if (!want_args(eval, argc, 1, 2, "log() takes 1 or 2 arguments")) return nova_val_none();
+    if (!num_arg(eval, argv, 0, &x, "log() requires numbers")) return nova_val_none();
+    if (argc == 2 && !num_arg(eval, argv, 1, &b, "log() requires numbers")) return nova_val_none();
+    if (x <= 0 || b <= 0 || b == 1) return fail(eval, "log() of a non-positive number or bad base");
+    return nova_val_number(argc == 2 ? log(x) / log(b) : log(x));
+}
+
+#define MATH2(fname, expr_)                                                                  \
+    static NovaValue n_##fname(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) { \
+        (void)u;                                                                             \
+        double a, b;                                                                         \
+        if (argc != 2) return fail(eval, #fname "() takes 2 arguments");                     \
+        if (!num_arg(eval, argv, 0, &a, #fname "() requires numbers") ||                     \
+            !num_arg(eval, argv, 1, &b, #fname "() requires numbers"))                       \
+            return nova_val_none();                                                          \
+        return nova_val_number(expr_);                                                       \
+    }
+
+MATH2(atan2, atan2(a, b))
+MATH2(pow, pow(a, b))
+MATH2(hypot, hypot(a, b))
+
+static NovaValue n_clamp(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    double x, lo, hi;
+    if (argc != 3) return fail(eval, "clamp(x, lo, hi) takes 3 arguments");
+    if (!num_arg(eval, argv, 0, &x, "clamp() requires numbers") || !num_arg(eval, argv, 1, &lo, "clamp() requires numbers") ||
+        !num_arg(eval, argv, 2, &hi, "clamp() requires numbers"))
+        return nova_val_none();
+    return nova_val_number(x < lo ? lo : x > hi ? hi : x);
+}
+
+static NovaValue n_lerp(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    double a, b, t;
+    if (argc != 3) return fail(eval, "lerp(a, b, t) takes 3 arguments");
+    if (!num_arg(eval, argv, 0, &a, "lerp() requires numbers") || !num_arg(eval, argv, 1, &b, "lerp() requires numbers") ||
+        !num_arg(eval, argv, 2, &t, "lerp() requires numbers"))
+        return nova_val_none();
+    return nova_val_number(a + (b - a) * t);
+}
+
+/* ---------------- 난수 (xorshift64*, 평가기마다 상태) ---------------- */
+
+static unsigned long long rng_next(NovaEvaluator* eval) {
+    unsigned long long x = eval->rng_state ? eval->rng_state : 0x9E3779B97F4A7C15ULL;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    eval->rng_state = x;
+    return x * 0x2545F4914F6CDD1DULL;
+}
+
+static double rng_unit(NovaEvaluator* eval) { /* [0, 1) */
+    return (double)(rng_next(eval) >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static NovaValue n_random(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    (void)argv;
+    if (argc != 0) return fail(eval, "random() takes no arguments");
+    return nova_val_number(rng_unit(eval));
+}
+
+static NovaValue n_uniform(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    double a, b;
+    if (argc != 2) return fail(eval, "uniform(a, b) takes 2 arguments");
+    if (!num_arg(eval, argv, 0, &a, "uniform() requires numbers") || !num_arg(eval, argv, 1, &b, "uniform() requires numbers"))
+        return nova_val_none();
+    return nova_val_number(a + (b - a) * rng_unit(eval));
+}
+
+static NovaValue n_randint(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    double a, b;
+    if (argc != 2) return fail(eval, "randint(a, b) takes 2 arguments");
+    if (!num_arg(eval, argv, 0, &a, "randint() requires numbers") || !num_arg(eval, argv, 1, &b, "randint() requires numbers"))
+        return nova_val_none();
+    a = ceil(a);
+    b = floor(b);
+    if (b < a) return fail(eval, "randint(a, b) needs a <= b");
+    double span = b - a + 1;
+    return nova_val_number(a + floor(rng_unit(eval) * span));
+}
+
+static NovaValue n_choice(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    if (argc != 1 || argv[0].kind != VAL_LIST || !argv[0].as.list_val) return fail(eval, "choice() requires a list");
+    NovaList* l = argv[0].as.list_val;
+    if (l->count == 0) return fail(eval, "choice() from an empty list");
+    int i = (int)floor(rng_unit(eval) * l->count);
+    if (i >= l->count) i = l->count - 1;
+    return nova_clone_value(l->items[i]);
+}
+
+static NovaValue n_shuffled(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    if (argc != 1 || argv[0].kind != VAL_LIST || !argv[0].as.list_val) return fail(eval, "shuffled() requires a list");
+    NovaList* src = argv[0].as.list_val;
+    NovaList* l = nova_list_new(src->count > 0 ? src->count : 1);
+    if (!l) return fail(eval, "Out of memory");
+    for (int i = 0; i < src->count; i++) nova_list_append(l, src->items[i]);
+    for (int i = l->count - 1; i > 0; i--) {
+        int j = (int)floor(rng_unit(eval) * (i + 1));
+        if (j > i) j = i;
+        NovaValue t = l->items[i];
+        l->items[i] = l->items[j];
+        l->items[j] = t;
+    }
+    return nova_val_list_take(l);
+}
+
+static NovaValue n_seed(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    double s;
+    if (argc != 1 || !num_arg(eval, argv, 0, &s, "seed() requires a number")) return nova_val_none();
+    nova_host_set_seed(eval, (unsigned long long)(long long)s);
+    return nova_val_none();
+}
+
+/* ---------------- 목록 ---------------- */
+
+static int list_arg(NovaEvaluator* eval, NovaValue v, NovaList** out, const char* msg) {
+    if (v.kind != VAL_LIST || !v.as.list_val) {
+        nova_raise(eval, msg);
+        return 0;
+    }
+    *out = v.as.list_val;
+    return 1;
+}
+
+static int is_callable(NovaValue v) {
+    return v.kind == VAL_FUNC || v.kind == VAL_NATIVE_FUNC || v.kind == VAL_BOUND_METHOD || v.kind == VAL_CLASS;
+}
+
+static NovaValue map_filter(NovaEvaluator* eval, int argc, const NovaValue* argv, int is_filter) {
+    const char* msg = is_filter ? "filter(f, list) takes a function and a list" : "map(f, list) takes a function and a list";
+    NovaList* src;
+    if (argc != 2 || !is_callable(argv[0])) return fail(eval, msg);
+    if (!list_arg(eval, argv[1], &src, msg)) return nova_val_none();
+    /* f 안에서 원본이 바뀌어도 안전하게 붙잡아 둔다 */
+    nova_list_retain(src);
+    NovaList* out = nova_list_new(src->count > 0 ? src->count : 1);
+    for (int i = 0; out && i < src->count && !eval->had_error; i++) {
+        NovaValue r = nova_call_value(eval, argv[0], 1, &src->items[i], eval->current_line);
+        if (eval->had_error) {
+            nova_free_value(&r);
+            break;
+        }
+        if (!is_filter) nova_list_append(out, r);
+        else if (nova_is_truthy(r)) nova_list_append(out, src->items[i]);
+        nova_free_value(&r);
+    }
+    nova_list_release(src);
+    if (!out) return fail(eval, "Out of memory");
+    if (eval->had_error) {
+        nova_list_release(out);
+        return nova_val_none();
+    }
+    return nova_val_list_take(out);
+}
+
+static NovaValue n_map(NovaEvaluator* e, int c, const NovaValue* a, void* u) { (void)u; return map_filter(e, c, a, 0); }
+static NovaValue n_filter(NovaEvaluator* e, int c, const NovaValue* a, void* u) { (void)u; return map_filter(e, c, a, 1); }
+
+static NovaValue any_all(NovaEvaluator* eval, int argc, const NovaValue* argv, int is_all) {
+    NovaList* l;
+    if (argc != 1) return fail(eval, is_all ? "all() takes 1 list" : "any() takes 1 list");
+    if (!list_arg(eval, argv[0], &l, is_all ? "all() requires a list" : "any() requires a list")) return nova_val_none();
+    for (int i = 0; i < l->count; i++) {
+        int t = nova_is_truthy(l->items[i]);
+        if (is_all && !t) return nova_val_bool(0);
+        if (!is_all && t) return nova_val_bool(1);
+    }
+    return nova_val_bool(is_all);
+}
+
+static NovaValue n_any(NovaEvaluator* e, int c, const NovaValue* a, void* u) { (void)u; return any_all(e, c, a, 0); }
+static NovaValue n_all(NovaEvaluator* e, int c, const NovaValue* a, void* u) { (void)u; return any_all(e, c, a, 1); }
+
+static NovaValue make_pair(NovaValue a, NovaValue b) {
+    NovaList* p = nova_list_new(2);
+    if (!p) return nova_val_none();
+    nova_list_append(p, a);
+    nova_list_append(p, b);
+    return nova_val_list_take(p);
+}
+
+/* zip(a, b): [[a0, b0], [a1, b1], ...] (짧은 쪽에 맞춤) */
+static NovaValue n_zip(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    NovaList *a, *b;
+    if (argc != 2) return fail(eval, "zip(a, b) takes 2 lists");
+    if (!list_arg(eval, argv[0], &a, "zip() requires lists") || !list_arg(eval, argv[1], &b, "zip() requires lists"))
+        return nova_val_none();
+    int n = a->count < b->count ? a->count : b->count;
+    NovaList* out = nova_list_new(n > 0 ? n : 1);
+    if (!out) return fail(eval, "Out of memory");
+    for (int i = 0; i < n; i++) {
+        NovaValue p = make_pair(a->items[i], b->items[i]);
+        nova_list_append(out, p);
+        nova_free_value(&p);
+    }
+    return nova_val_list_take(out);
+}
+
+/* enumerate(list[, 시작]): [[0, x0], [1, x1], ...] */
+static NovaValue n_enumerate(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    NovaList* l;
+    double start = 0;
+    if (!want_args(eval, argc, 1, 2, "enumerate() takes a list and an optional start")) return nova_val_none();
+    if (!list_arg(eval, argv[0], &l, "enumerate() requires a list")) return nova_val_none();
+    if (argc == 2 && !num_arg(eval, argv, 1, &start, "enumerate() start must be a number")) return nova_val_none();
+    NovaList* out = nova_list_new(l->count > 0 ? l->count : 1);
+    if (!out) return fail(eval, "Out of memory");
+    for (int i = 0; i < l->count; i++) {
+        NovaValue p = make_pair(nova_val_number(start + i), l->items[i]);
+        nova_list_append(out, p);
+        nova_free_value(&p);
+    }
+    return nova_val_list_take(out);
+}
+
+/* ---------------- 등록 ---------------- */
+
+void nova_host_set_seed(NovaEvaluator* eval, unsigned long long seed) {
+    if (!eval) return;
+    /* splitmix64 로 섞어서 0 이 안 되게 */
+    unsigned long long z = seed + 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= z >> 31;
+    eval->rng_state = z ? z : 0x9E3779B97F4A7C15ULL;
+}
+
+void nova_stdlib_register(NovaEvaluator* eval) {
+    static const struct { const char* name; NovaNativeFn fn; } fns[] = {
+        {"keys", n_keys}, {"values", n_values}, {"items", n_items}, {"get", n_get}, {"merge", n_merge},
+        {"sqrt", n_sqrt}, {"sin", n_sin}, {"cos", n_cos}, {"tan", n_tan}, {"asin", n_asin}, {"acos", n_acos},
+        {"atan", n_atan}, {"atan2", n_atan2}, {"exp", n_exp}, {"log", n_log}, {"log10", n_log10},
+        {"pow", n_pow}, {"hypot", n_hypot}, {"clamp", n_clamp}, {"lerp", n_lerp}, {"sign", n_sign},
+        {"deg", n_deg}, {"rad", n_rad},
+        {"random", n_random}, {"uniform", n_uniform}, {"randint", n_randint}, {"choice", n_choice},
+        {"shuffled", n_shuffled}, {"seed", n_seed},
+        {"map", n_map}, {"filter", n_filter}, {"any", n_any}, {"all", n_all}, {"zip", n_zip},
+        {"enumerate", n_enumerate},
+    };
+    for (size_t i = 0; i < sizeof fns / sizeof fns[0]; i++) nova_host_register_fn(eval, fns[i].name, fns[i].fn);
+    nova_host_set_number(eval, "pi", M_PI);
+    nova_host_set_number(eval, "e", M_E);
+    nova_host_set_number(eval, "inf", INFINITY);
+}
