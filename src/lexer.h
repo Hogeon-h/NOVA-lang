@@ -67,6 +67,12 @@ typedef enum {
     TOK_LBRACE,      /* { */
     TOK_RBRACE,      /* } */
 
+    TOK_FSTRING,     /* f"..." */
+    TOK_AMP,         /* & */
+    TOK_PIPE,        /* | */
+    TOK_TILDE,       /* ~ */
+    TOK_SHL,         /* << */
+    TOK_SHR,         /* >> */
     TOK_ERROR
 } NovaTokenType;
 

@@ -407,6 +407,7 @@ static NovaExpr* parse_or(NovaParser* parser);
 static NovaExpr* parse_and(NovaParser* parser);
 static NovaExpr* parse_comparison(NovaParser* parser);
 static NovaExpr* parse_term(NovaParser* parser);
+static NovaExpr* parse_bitor(NovaParser* parser);
 static NovaExpr* parse_factor(NovaParser* parser);
 static NovaExpr* parse_unary(NovaParser* parser);
 static NovaExpr* parse_power(NovaParser* parser);
@@ -567,7 +568,7 @@ static NovaExpr* parse_and(NovaParser* parser) {
 }
 
 static NovaExpr* parse_comparison(NovaParser* parser) {
-    NovaExpr* first = parse_term(parser);
+    NovaExpr* first = parse_bitor(parser);
     if (!first) return NULL;
 
     NovaExpr** operands = NULL;
@@ -602,7 +603,7 @@ static NovaExpr* parse_comparison(NovaParser* parser) {
             break;
         }
 
-        NovaExpr* right = parse_term(parser);
+        NovaExpr* right = parse_bitor(parser);
         if (!right) {
             for (int i = 0; i < count; i++) free_expr(operands[i]);
             free(operands);
@@ -724,6 +725,38 @@ static NovaExpr* parse_comparison(NovaParser* parser) {
     return chain;
 }
 
+/* 비트 연산 (Python 순서: | < & < << >> < + -). ^ 는 NOVA 에서 거듭제곱이라 xor 는 xor() */
+static NovaExpr* parse_bin_level(NovaParser* parser, NovaExpr* (*next)(NovaParser*),
+                                 NovaTokenType a, NovaTokenType b) {
+    NovaExpr* expr = next(parser);
+    if (!expr) return NULL;
+    while (check(parser, a) || (b != TOK_ERROR && check(parser, b))) {
+        NovaTokenType op = parser->current.type;
+        int line = parser->current.line;
+        advance_tok(parser);
+        NovaExpr* right = next(parser);
+        if (!right) {
+            free_expr(expr);
+            return NULL;
+        }
+        NovaExpr* bin = new_expr(EXPR_BINARY, line);
+        if (!bin) {
+            parser->had_error = 1;
+            free_expr(expr);
+            free_expr(right);
+            return NULL;
+        }
+        bin->as.binary.op = op;
+        bin->as.binary.left = expr;
+        bin->as.binary.right = right;
+        expr = bin;
+    }
+    return expr;
+}
+static NovaExpr* parse_shift(NovaParser* parser) { return parse_bin_level(parser, parse_term, TOK_SHL, TOK_SHR); }
+static NovaExpr* parse_bitand(NovaParser* parser) { return parse_bin_level(parser, parse_shift, TOK_AMP, TOK_ERROR); }
+static NovaExpr* parse_bitor(NovaParser* parser) { return parse_bin_level(parser, parse_bitand, TOK_PIPE, TOK_ERROR); }
+
 static NovaExpr* parse_term(NovaParser* parser) {
     NovaExpr* expr = parse_factor(parser);
     if (!expr) return NULL;
@@ -780,7 +813,7 @@ static NovaExpr* parse_factor(NovaParser* parser) {
 }
 
 static NovaExpr* parse_unary(NovaParser* parser) {
-    if (check(parser, TOK_NOT) || check(parser, TOK_MINUS) || check(parser, TOK_PLUS)) {
+    if (check(parser, TOK_NOT) || check(parser, TOK_MINUS) || check(parser, TOK_PLUS) || check(parser, TOK_TILDE)) {
         NovaTokenType op = parser->current.type;
         int line = parser->current.line;
         advance_tok(parser);
@@ -893,8 +926,37 @@ static NovaExpr* parse_call(NovaParser* parser) {
             expr = call;
         } else if (match_tok(parser, TOK_LBRACKET)) {
             int line = parser->previous.line;
-            NovaExpr* idx_expr = parse_expr(parser);
+            NovaExpr* idx_expr = check(parser, TOK_COLON) ? NULL : parse_expr(parser);
+            if (!idx_expr && parser->had_error) {
+                free_expr(expr);
+                return NULL;
+            }
+            if (match_tok(parser, TOK_COLON)) {
+                /* 슬라이스 a[start:end:step] (각각 생략 가능) */
+                NovaExpr* end_e = (check(parser, TOK_RBRACKET) || check(parser, TOK_COLON)) ? NULL : parse_expr(parser);
+                NovaExpr* step_e = NULL;
+                if (!parser->had_error && match_tok(parser, TOK_COLON) && !check(parser, TOK_RBRACKET)) {
+                    step_e = parse_expr(parser);
+                }
+                if (!parser->had_error) consume(parser, TOK_RBRACKET, "Expected ']' after slice");
+                NovaExpr* sl = parser->had_error ? NULL : new_expr(EXPR_SLICE, line);
+                if (!sl) {
+                    parser->had_error = 1;
+                    free_expr(expr);
+                    free_expr(idx_expr);
+                    free_expr(end_e);
+                    free_expr(step_e);
+                    return NULL;
+                }
+                sl->as.slice.target = expr;
+                sl->as.slice.start = idx_expr;
+                sl->as.slice.end = end_e;
+                sl->as.slice.step = step_e;
+                expr = sl;
+                continue;
+            }
             if (!idx_expr) {
+                error_at(parser, &parser->current, "Expected index");
                 free_expr(expr);
                 return NULL;
             }
@@ -944,6 +1006,167 @@ static NovaExpr* parse_call(NovaParser* parser) {
     return expr;
 }
 
+/* f"..." 안의 {식} 하나를 따로 파싱 (괄호로 감싸서 공백 · 줄바꿈 무시) */
+static NovaExpr* parse_sub_expr(NovaParser* parent, const char* text, int len, int line) {
+    char* buf = (char*)malloc((size_t)len + 3);
+    if (!buf) {
+        parent->had_error = 1;
+        return NULL;
+    }
+    buf[0] = '(';
+    memcpy(buf + 1, text, (size_t)len);
+    buf[len + 1] = ')';
+    buf[len + 2] = '\0';
+    NovaLexer lx;
+    nova_lexer_init(&lx, buf);
+    lx.line = line;
+    NovaParser sub;
+    nova_parser_init(&sub, &lx);
+    NovaExpr* e = sub.had_error ? NULL : parse_expr(&sub);
+    if (e && !sub.had_error && sub.current.type != TOK_EOF && sub.current.type != TOK_NEWLINE) {
+        error_at(&sub, &sub.current, "Unexpected text in f-string expression");
+    }
+    if (sub.had_error) {
+        free_expr(e);
+        e = NULL;
+        parent->had_error = 1;
+    }
+    /* 식 안의 이름 · 문자열은 전부 복사해 두었으므로 buf 는 지워도 된다 */
+    free(buf);
+    return e;
+}
+
+static int fstring_push(NovaExpr* f, NovaExpr* part, char* spec) {
+    NovaExpr** p = (NovaExpr**)realloc(f->as.fstring.parts, sizeof(NovaExpr*) * (size_t)(f->as.fstring.count + 1));
+    if (!p) return 0;
+    f->as.fstring.parts = p;
+    char** sp = (char**)realloc(f->as.fstring.specs, sizeof(char*) * (size_t)(f->as.fstring.count + 1));
+    if (!sp) return 0;
+    f->as.fstring.specs = sp;
+    f->as.fstring.parts[f->as.fstring.count] = part;
+    f->as.fstring.specs[f->as.fstring.count] = spec;
+    f->as.fstring.count++;
+    return 1;
+}
+
+static NovaExpr* make_raw_string(const char* s, int len, int line) {
+    NovaExpr* e = new_expr(EXPR_LITERAL_STRING, line);
+    if (!e) return NULL;
+    e->as.string_val.start = dup_token_str(s, len);
+    e->as.string_val.length = len;
+    if (!e->as.string_val.start) {
+        free(e);
+        return NULL;
+    }
+    return e;
+}
+
+/* f"P{p} {gap:.1f}초" → 글자 · 식 조각들. {{ }} 는 중괄호 글자 */
+static NovaExpr* parse_fstring(NovaParser* parser, NovaToken tok) {
+    const char* t = tok.start + 1; /* f 다음 */
+    int n = tok.length - 1;
+    int q = (n >= 6 && t[1] == t[0] && t[2] == t[0]) ? 3 : 1;
+    const char* body = t + q;
+    int blen = n - 2 * q;
+    NovaExpr* f = new_expr(EXPR_FSTRING, tok.line);
+    if (!f || blen < 0) {
+        parser->had_error = 1;
+        free(f);
+        return NULL;
+    }
+    f->as.fstring.parts = NULL;
+    f->as.fstring.specs = NULL;
+    f->as.fstring.count = 0;
+
+    char* lit = (char*)malloc((size_t)blen + 1);
+    int litn = 0;
+    int ok = lit != NULL;
+    for (int i = 0; ok && i < blen;) {
+        char c = body[i];
+        if (c == '\\' && i + 1 < blen) { /* 이스케이프는 그대로 (실행할 때 풀림) */
+            lit[litn++] = body[i++];
+            lit[litn++] = body[i++];
+            continue;
+        }
+        if (c == '{' && i + 1 < blen && body[i + 1] == '{') {
+            lit[litn++] = '{';
+            i += 2;
+            continue;
+        }
+        if (c == '}' && i + 1 < blen && body[i + 1] == '}') {
+            lit[litn++] = '}';
+            i += 2;
+            continue;
+        }
+        if (c == '}') {
+            error_at(parser, &tok, "Single '}' in f-string (use '}}')");
+            ok = 0;
+            break;
+        }
+        if (c != '{') {
+            lit[litn++] = c;
+            i++;
+            continue;
+        }
+        /* {식[:형식]} 끝 찾기 (괄호 · 문자열 안의 } : 는 건너뜀) */
+        int j = i + 1, depth = 0, colon = -1;
+        char inq = 0;
+        for (; j < blen; j++) {
+            char d = body[j];
+            if (inq) {
+                if (d == '\\') j++;
+                else if (d == inq) inq = 0;
+                continue;
+            }
+            if (d == '"' || d == '\'') inq = d;
+            else if (d == '(' || d == '[' || d == '{') depth++;
+            else if (d == ')' || d == ']') depth--;
+            else if (d == '}') {
+                if (depth == 0) break;
+                depth--;
+            } else if (d == ':' && depth == 0 && colon < 0) colon = j;
+        }
+        if (j >= blen) {
+            error_at(parser, &tok, "Unclosed '{' in f-string");
+            ok = 0;
+            break;
+        }
+        if (litn > 0) {
+            NovaExpr* le = make_raw_string(lit, litn, tok.line);
+            if (!le || !fstring_push(f, le, NULL)) {
+                free_expr(le);
+                ok = 0;
+                break;
+            }
+            litn = 0;
+        }
+        int eend = colon >= 0 ? colon : j;
+        NovaExpr* e = parse_sub_expr(parser, body + i + 1, eend - (i + 1), tok.line);
+        char* spec = colon >= 0 ? dup_token_str(body + colon + 1, j - colon - 1) : NULL;
+        if (!e || !fstring_push(f, e, spec)) {
+            free_expr(e);
+            free(spec);
+            ok = 0;
+            break;
+        }
+        i = j + 1;
+    }
+    if (ok && litn > 0) {
+        NovaExpr* le = make_raw_string(lit, litn, tok.line);
+        if (!le || !fstring_push(f, le, NULL)) {
+            free_expr(le);
+            ok = 0;
+        }
+    }
+    free(lit);
+    if (!ok) {
+        parser->had_error = 1;
+        free_expr(f);
+        return NULL;
+    }
+    return f;
+}
+
 static NovaExpr* parse_primary(NovaParser* parser) {
     NovaToken tok = parser->current;
 
@@ -957,14 +1180,20 @@ static NovaExpr* parse_primary(NovaParser* parser) {
         return expr;
     }
 
+    if (match_tok(parser, TOK_FSTRING)) {
+        return parse_fstring(parser, tok);
+    }
+
     if (match_tok(parser, TOK_STRING)) {
         NovaExpr* expr = new_expr(EXPR_LITERAL_STRING, tok.line);
         if (!expr) {
             parser->had_error = 1;
             return NULL;
         }
-        int len = tok.length >= 2 ? tok.length - 2 : 0;
-        const char* raw = tok.length >= 2 ? (tok.start + 1) : tok.start;
+        /* "..." · '...' · """...""" */
+        int q = (tok.length >= 6 && tok.start[1] == tok.start[0] && tok.start[2] == tok.start[0]) ? 3 : 1;
+        int len = tok.length >= 2 * q ? tok.length - 2 * q : 0;
+        const char* raw = tok.length >= 2 * q ? (tok.start + q) : tok.start;
         expr->as.string_val.start = dup_token_str(raw, len);
         expr->as.string_val.length = len;
         if (!expr->as.string_val.start) {
@@ -1792,6 +2021,16 @@ static void print_expr(const NovaExpr* expr) {
         case EXPR_DICT:
             printf("{...}");
             break;
+        case EXPR_FSTRING:
+            printf("f\"...\"");
+            break;
+        case EXPR_SLICE:
+            print_expr(expr->as.slice.target);
+            printf("[:]");
+            break;
+        case EXPR_LISTCOMP:
+            printf("[... for ...]");
+            break;
         case EXPR_LIST:
             printf("[");
             for (int i = 0; i < expr->as.list_literal.count; i++) {
@@ -2028,6 +2267,28 @@ static void free_expr(NovaExpr* expr) {
             free((void*)expr->as.ident.start);
             expr->as.ident.start = NULL;
             expr->as.ident.length = 0;
+            break;
+        case EXPR_FSTRING:
+            for (int i = 0; i < expr->as.fstring.count; i++) {
+                free_expr(expr->as.fstring.parts[i]);
+                free(expr->as.fstring.specs[i]);
+            }
+            free(expr->as.fstring.parts);
+            free(expr->as.fstring.specs);
+            break;
+        case EXPR_SLICE:
+            free_expr(expr->as.slice.target);
+            free_expr(expr->as.slice.start);
+            free_expr(expr->as.slice.end);
+            free_expr(expr->as.slice.step);
+            break;
+        case EXPR_LISTCOMP:
+            free_expr(expr->as.listcomp.elem);
+            free_expr(expr->as.listcomp.iter);
+            free_expr(expr->as.listcomp.cond);
+            for (int i = 0; i < expr->as.listcomp.var_count; i++) free((void*)expr->as.listcomp.vars[i]);
+            free(expr->as.listcomp.vars);
+            free(expr->as.listcomp.var_lens);
             break;
         case EXPR_LIST:
         case EXPR_DICT:

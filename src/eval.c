@@ -891,6 +891,132 @@ static char* value_to_text(NovaValue v, int quoted, int* out_len) {
     return nova_sb_take(&sb, out_len);
 }
 
+static int spec_has_align(const char* spec) {
+    if (!spec || !spec[0]) return 0;
+    return spec[0] == '<' || spec[0] == '>' || spec[0] == '^' ||
+           (spec[1] == '<' || spec[1] == '>' || spec[1] == '^');
+}
+
+/* 형식 지정: [[채움]정렬][+][0][너비][,][.자리수][종류]  (Python format 과 같은 모양)
+   정렬 < > ^, 종류 f e g d % x s.  예) ".1f" "5.2f" ">8" "^10" "," "+.3f" "03d" ".0%" */
+static int format_with_spec(NovaStrBuf* out, NovaValue v, const char* spec) {
+    char fill = ' ', align = 0, sign = 0, type = 0;
+    int zero = 0, width = 0, comma = 0, prec = -1;
+    const char* p = spec ? spec : "";
+    if (p[0] && (p[1] == '<' || p[1] == '>' || p[1] == '^')) {
+        fill = p[0];
+        align = p[1];
+        p += 2;
+    } else if (p[0] == '<' || p[0] == '>' || p[0] == '^') {
+        align = *p++;
+    }
+    if (*p == '+' || *p == '-' || *p == ' ') sign = *p++;
+    if (*p == '0') {
+        zero = 1;
+        p++;
+    }
+    while (*p >= '0' && *p <= '9') width = width * 10 + (*p++ - '0');
+    if (*p == ',') {
+        comma = 1;
+        p++;
+    }
+    if (*p == '.') {
+        p++;
+        prec = 0;
+        while (*p >= '0' && *p <= '9') prec = prec * 10 + (*p++ - '0');
+    }
+    if (*p) type = *p++;
+    if (*p || width > 1000 || prec > 100) return 0; /* 모르는 형식 */
+
+    NovaStrBuf body;
+    nova_sb_init(&body);
+    int is_num = (v.kind == VAL_NUMBER);
+    if (type && type != 's' && !is_num) {
+        nova_sb_free(&body);
+        return 0;
+    }
+    if (is_num && type != 's') {
+        double x = v.as.number_val;
+        char buf[160];
+        char flag[2] = {sign == '+' ? '+' : sign == ' ' ? ' ' : 0, 0};
+        if (type == 'f' || type == 'e' || type == 'g') {
+            char f[16];
+            snprintf(f, sizeof f, "%%%s.%d%c", flag, prec < 0 ? 6 : prec, type);
+            snprintf(buf, sizeof buf, f, x);
+        } else if (type == '%') {
+            char f[16];
+            snprintf(f, sizeof f, "%%%s.%df%%%%", flag, prec < 0 ? 6 : prec);
+            snprintf(buf, sizeof buf, f, x * 100.0);
+        } else if (type == 'd') {
+            if (x != trunc(x)) {
+                nova_sb_free(&body);
+                return 0;
+            }
+            snprintf(buf, sizeof buf, sign == '+' ? "%+.0f" : "%.0f", x);
+        } else if (type == 'x') {
+            snprintf(buf, sizeof buf, "%llx", (unsigned long long)(long long)x);
+        } else if (prec >= 0) { /* 종류 없이 .2 → 유효숫자처럼 고정 소수 */
+            snprintf(buf, sizeof buf, sign == '+' ? "%+.*f" : "%.*f", prec, x);
+        } else {
+            nova_format_number(x, buf, sizeof buf);
+            if (sign == '+' && x >= 0) {
+                memmove(buf + 1, buf, strlen(buf) + 1);
+                buf[0] = '+';
+            }
+        }
+        if (comma) { /* 정수 부분에 천 단위 쉼표 */
+            char* dot = strpbrk(buf, ".e%");
+            int intlen = dot ? (int)(dot - buf) : (int)strlen(buf);
+            int start = (buf[0] == '-' || buf[0] == '+') ? 1 : 0;
+            nova_sb_append(&body, buf, start);
+            int digits = intlen - start;
+            for (int i = 0; i < digits; i++) {
+                if (i > 0 && (digits - i) % 3 == 0) nova_sb_append_char(&body, ',');
+                nova_sb_append_char(&body, buf[start + i]);
+            }
+            nova_sb_append_cstr(&body, buf + intlen);
+        } else {
+            nova_sb_append_cstr(&body, buf);
+        }
+        if (!align) align = '>';
+    } else {
+        value_append(&body, v, 0, 0);
+        if (prec >= 0 && v.kind == VAL_STRING) { /* 문자열 .5 → 앞 5 글자 */
+            int keep = nova_utf8_offset(body.data ? body.data : "", body.len, prec);
+            body.len = keep;
+            if (body.data) body.data[keep] = '\0';
+        }
+        if (!align) align = '<';
+    }
+    int shown = nova_utf8_count(body.data ? body.data : "", body.len);
+    int pad = width > shown ? width - shown : 0;
+    if (zero && is_num && !spec_has_align(spec)) {
+        /* 0 채우기: 부호 뒤에 */
+        int sgn = body.len > 0 && (body.data[0] == '-' || body.data[0] == '+');
+        nova_sb_append(out, body.data, sgn);
+        for (int i = 0; i < pad; i++) nova_sb_append_char(out, '0');
+        nova_sb_append(out, body.data + sgn, body.len - sgn);
+    } else {
+        int left = align == '<' ? 0 : align == '^' ? pad / 2 : pad;
+        for (int i = 0; i < left; i++) nova_sb_append_char(out, fill);
+        nova_sb_append(out, body.data, body.len);
+        for (int i = 0; i < pad - left; i++) nova_sb_append_char(out, fill);
+    }
+    nova_sb_free(&body);
+    return 1;
+}
+
+/* stdlib 의 format(값, "형식") */
+char* nova_format_value(NovaValue v, const char* spec, int* out_len) {
+    NovaStrBuf sb;
+    nova_sb_init(&sb);
+    if (!format_with_spec(&sb, v, spec)) {
+        nova_sb_free(&sb);
+        return NULL;
+    }
+    return nova_sb_take(&sb, out_len);
+}
+
 void nova_raise(NovaEvaluator* eval, const char* msg) {
     if (eval) runtime_error(eval, eval->current_line, msg ? msg : "Runtime error");
 }
@@ -1710,6 +1836,21 @@ static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* 
                 res = nova_val_bool(op == TOK_LT ? c < 0 : op == TOK_LTE ? c <= 0 : op == TOK_GT ? c > 0 : c >= 0);
             } else {
                 runtime_error(eval, expr->line, "Comparison requires two numbers, strings or lists");
+            }
+        }
+    } else if (op == TOK_AMP || op == TOK_PIPE || op == TOK_SHL || op == TOK_SHR) {
+        /* 비트 연산: 정수로 바꿔서 */
+        if (left.kind != VAL_NUMBER || right.kind != VAL_NUMBER ||
+            !isfinite(left.as.number_val) || !isfinite(right.as.number_val)) {
+            runtime_error(eval, expr->line, "Bitwise operators require numbers");
+        } else {
+            long long a = (long long)left.as.number_val, b = (long long)right.as.number_val;
+            if ((op == TOK_SHL || op == TOK_SHR) && (b < 0 || b > 62)) {
+                runtime_error(eval, expr->line, "Shift count must be 0..62");
+            } else {
+                long long r = op == TOK_AMP ? (a & b) : op == TOK_PIPE ? (a | b)
+                            : op == TOK_SHL ? (long long)((unsigned long long)a << b) : (a >> b);
+                res = nova_val_number((double)r);
             }
         }
     } else if (op == TOK_PLUS) {
@@ -3600,6 +3741,103 @@ static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             }
             return out;
         }
+        case EXPR_FSTRING: {
+            NovaStrBuf sb;
+            nova_sb_init(&sb);
+            for (int i = 0; i < expr->as.fstring.count && !eval->had_error; i++) {
+                NovaValue v = eval_expr(eval, env, expr->as.fstring.parts[i]);
+                if (eval->had_error) {
+                    nova_free_value(&v);
+                    break;
+                }
+                const char* spec = expr->as.fstring.specs[i];
+                if (spec) {
+                    if (!format_with_spec(&sb, v, spec)) {
+                        char msg[160];
+                        snprintf(msg, sizeof msg, "Bad format spec ':%.60s' for a %s", spec, type_name_of_value(v));
+                        runtime_error(eval, expr->line, msg);
+                    }
+                } else {
+                    value_append(&sb, v, 0, 0);
+                }
+                nova_free_value(&v);
+            }
+            int n = 0;
+            char* text = nova_sb_take(&sb, &n);
+            if (eval->had_error || !text) {
+                free(text);
+                if (!eval->had_error) runtime_error(eval, expr->line, "Out of memory in f-string");
+                return nova_val_none();
+            }
+            NovaValue out = nova_val_string_n(text, n);
+            free(text);
+            return out;
+        }
+        case EXPR_SLICE: {
+            NovaValue target = eval_expr(eval, env, expr->as.slice.target);
+            double parts[3] = {0, 0, 1};
+            int given[3] = {0, 0, 0};
+            NovaExpr* pe[3] = {expr->as.slice.start, expr->as.slice.end, expr->as.slice.step};
+            for (int k = 0; k < 3 && !eval->had_error; k++) {
+                if (!pe[k]) continue;
+                NovaValue v = eval_expr(eval, env, pe[k]);
+                if (!eval->had_error && (v.kind != VAL_NUMBER || !isfinite(v.as.number_val))) {
+                    runtime_error(eval, expr->line, "Slice indices must be numbers");
+                }
+                if (!eval->had_error) {
+                    parts[k] = trunc(v.as.number_val);
+                    given[k] = 1;
+                }
+                nova_free_value(&v);
+            }
+            NovaValue res = nova_val_none();
+            if (!eval->had_error) {
+                int is_str = target.kind == VAL_STRING;
+                if (!is_str && (target.kind != VAL_LIST || !target.as.list_val)) {
+                    runtime_error(eval, expr->line, "Slicing requires a list or string");
+                } else if (parts[2] == 0) {
+                    runtime_error(eval, expr->line, "Slice step must not be zero");
+                } else {
+                    const char* chars = is_str ? target.as.string_val.chars : NULL;
+                    int blen = is_str ? target.as.string_val.length : 0;
+                    long n = is_str ? nova_utf8_count(chars, blen) : target.as.list_val->count;
+                    long step = (long)parts[2];
+                    /* Python 과 같은 경계 처리 */
+                    long lo, hi;
+                    long st = given[0] ? (long)parts[0] : (step > 0 ? 0 : n - 1);
+                    long en = given[1] ? (long)parts[1] : (step > 0 ? n : -n - 1);
+                    if (given[0] && st < 0) st += n;
+                    if (given[1] && en < 0) en += n;
+                    if (step > 0) {
+                        lo = st < 0 ? 0 : st > n ? n : st;
+                        hi = en < 0 ? 0 : en > n ? n : en;
+                    } else {
+                        lo = st < -1 ? -1 : st > n - 1 ? n - 1 : st;
+                        hi = en < -1 ? -1 : en > n - 1 ? n - 1 : en;
+                    }
+                    if (is_str) {
+                        NovaStrBuf sb;
+                        nova_sb_init(&sb);
+                        for (long i = lo; step > 0 ? i < hi : i > hi; i += step) {
+                            int at = nova_utf8_offset(chars, blen, (int)i);
+                            nova_sb_append(&sb, chars + at, nova_utf8_char_len(chars, blen, at));
+                        }
+                        int outn = 0;
+                        char* t = nova_sb_take(&sb, &outn);
+                        res = t ? nova_val_string_n(t, outn) : nova_val_none();
+                        free(t);
+                    } else {
+                        NovaList* out = nova_list_new(4);
+                        for (long i = lo; out && (step > 0 ? i < hi : i > hi); i += step) {
+                            nova_list_append(out, target.as.list_val->items[i]);
+                        }
+                        res = out ? nova_val_list_take(out) : nova_val_none();
+                    }
+                }
+            }
+            nova_free_value(&target);
+            return res;
+        }
         case EXPR_DICT: {
             NovaDict* d = nova_dict_new();
             if (!d) {
@@ -3732,6 +3970,9 @@ static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             } else if (expr->as.unary.op == TOK_MINUS) {
                 if (right.kind == VAL_NUMBER) res = nova_val_number(-right.as.number_val);
                 else runtime_error(eval, expr->line, "Unary '-' requires a number");
+            } else if (expr->as.unary.op == TOK_TILDE) {
+                if (right.kind == VAL_NUMBER) res = nova_val_number((double)(~(long long)right.as.number_val));
+                else runtime_error(eval, expr->line, "Unary '~' requires a number");
             } else if (expr->as.unary.op == TOK_PLUS) {
                 if (right.kind == VAL_NUMBER) res = nova_val_number(+right.as.number_val);
                 else runtime_error(eval, expr->line, "Unary '+' requires a number");

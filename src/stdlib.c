@@ -20,6 +20,7 @@
 #endif
 
 char* nova_value_to_text(NovaValue v, int quoted, int* out_len);
+char* nova_format_value(NovaValue v, const char* spec, int* out_len);
 int nova_values_equal(NovaValue a, NovaValue b);
 int nova_is_truthy(NovaValue v);
 
@@ -372,6 +373,22 @@ static NovaValue n_enumerate(NovaEvaluator* eval, int argc, const NovaValue* arg
     return nova_val_list_take(out);
 }
 
+/* format(값, "형식"): f-string 의 {값:형식} 과 같음 */
+static NovaValue n_format(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    if (argc != 2 || argv[1].kind != VAL_STRING) return fail(eval, "format(value, spec) takes a value and a spec string");
+    char spec[128];
+    int n = argv[1].as.string_val.length < 127 ? argv[1].as.string_val.length : 127;
+    memcpy(spec, argv[1].as.string_val.chars, (size_t)n);
+    spec[n] = '\0';
+    int len = 0;
+    char* t = nova_format_value(argv[0], spec, &len);
+    if (!t) return fail(eval, "Bad format spec");
+    NovaValue r = nova_val_string_n(t, len);
+    free(t);
+    return r;
+}
+
 /* ---------------- 등록 ---------------- */
 
 void nova_host_set_seed(NovaEvaluator* eval, unsigned long long seed) {
@@ -394,7 +411,7 @@ void nova_stdlib_register(NovaEvaluator* eval) {
         {"random", n_random}, {"uniform", n_uniform}, {"randint", n_randint}, {"choice", n_choice},
         {"shuffled", n_shuffled}, {"seed", n_seed},
         {"map", n_map}, {"filter", n_filter}, {"any", n_any}, {"all", n_all}, {"zip", n_zip},
-        {"enumerate", n_enumerate},
+        {"enumerate", n_enumerate}, {"format", n_format},
     };
     for (size_t i = 0; i < sizeof fns / sizeof fns[0]; i++) nova_host_register_fn(eval, fns[i].name, fns[i].fn);
     nova_host_set_number(eval, "pi", M_PI);

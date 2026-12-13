@@ -270,31 +270,72 @@ static NovaToken scan_number(NovaLexer* lexer, const char* start, int line) {
     return make_token(lexer, TOK_NUMBER, start, line);
 }
 
-static NovaToken scan_string(NovaLexer* lexer, const char* start, int line) {
-    while (!is_at_end(lexer) && peek(lexer) != '"') {
-        if (peek(lexer) == '\\' && peek_next(lexer) != '\0') {
-            advance(lexer);
-            if (peek(lexer) == '\n') {
-                lexer->line++;
+/* 문자열: "..." · '...' · 세 따옴표 """...""" (여러 줄). 따옴표는 start 에서 읽는다 (f"..." 는 start 가 f) */
+static NovaToken scan_string_kind(NovaLexer* lexer, const char* start, int line, NovaTokenType kind) {
+    char q = lexer->source[lexer->current - 1];
+    int triple = 0;
+    if (peek(lexer) == q && peek_next(lexer) == q) {
+        advance(lexer);
+        advance(lexer);
+        triple = 1;
+    }
+    int brace = 0;   /* f-string 의 {식} 안: 거기 따옴표는 문자열을 끝내지 않는다 */
+    char inner = 0;
+    for (;;) {
+        if (is_at_end(lexer)) {
+            return error_token("Unterminated string literal", line);
+        }
+        char c = peek(lexer);
+        if (kind == TOK_FSTRING && (brace > 0 || c == '{')) {
+            if (inner) {
+                if (c == '\\' && peek_next(lexer) != '\0') advance(lexer);
+                else if (c == inner) inner = 0;
+            } else if (c == '{') {
+                if (brace == 0 && peek_next(lexer) == '{') advance(lexer); /* {{ */
+                else brace++;
+            } else if (c == '}') {
+                brace--;
+            } else if ((c == '"' || c == '\'') && brace > 0) {
+                inner = c;
             }
+            if (c == '\n') lexer->line++;
             advance(lexer);
             continue;
         }
-        if (peek(lexer) == '\n') {
-            lexer->line++;
+        if (c == '\\' && peek_next(lexer) != '\0') {
+            advance(lexer);
+            if (peek(lexer) == '\n') lexer->line++;
+            advance(lexer);
+            continue;
         }
+        if (c == q) {
+            if (!triple) {
+                advance(lexer);
+                break;
+            }
+            if (peek_next(lexer) == q && lexer->source[lexer->current + 2] == q) {
+                advance(lexer);
+                advance(lexer);
+                advance(lexer);
+                break;
+            }
+        }
+        if (c == '\n') lexer->line++;
         advance(lexer);
     }
+    return make_token(lexer, kind, start, line);
+}
 
-    if (is_at_end(lexer)) {
-        return error_token("Unterminated string literal", line);
-    }
-
-    advance(lexer);
-    return make_token(lexer, TOK_STRING, start, line);
+static NovaToken scan_string(NovaLexer* lexer, const char* start, int line) {
+    return scan_string_kind(lexer, start, line, TOK_STRING);
 }
 
 static NovaToken scan_identifier(NovaLexer* lexer, const char* start, int line) {
+    /* f"..." · f'...' : 포맷 문자열 */
+    if ((start[0] == 'f' || start[0] == 'F') && (peek(lexer) == '"' || peek(lexer) == '\'')) {
+        advance(lexer);
+        return scan_string_kind(lexer, start, line, TOK_FSTRING);
+    }
     while (!is_at_end(lexer) && is_ident_part(peek(lexer))) {
         advance(lexer);
     }
@@ -367,7 +408,7 @@ NovaToken nova_lexer_next(NovaLexer* lexer) {
         return scan_number(lexer, start, token_line);
     }
 
-    if (c == '"') {
+    if (c == '"' || c == '\'') {
         return scan_string(lexer, start, token_line);
     }
 
@@ -397,9 +438,17 @@ NovaToken nova_lexer_next(NovaLexer* lexer) {
             }
             return error_token("Unexpected character '!'", token_line);
         case '<':
+            if (match(lexer, '<')) return make_token(lexer, TOK_SHL, start, token_line);
             return make_token(lexer, match(lexer, '=') ? TOK_LTE : TOK_LT, start, token_line);
         case '>':
+            if (match(lexer, '>')) return make_token(lexer, TOK_SHR, start, token_line);
             return make_token(lexer, match(lexer, '=') ? TOK_GTE : TOK_GT, start, token_line);
+        case '&':
+            return make_token(lexer, TOK_AMP, start, token_line);
+        case '|':
+            return make_token(lexer, TOK_PIPE, start, token_line);
+        case '~':
+            return make_token(lexer, TOK_TILDE, start, token_line);
         case ':':
             return make_token(lexer, TOK_COLON, start, token_line);
         case ',':

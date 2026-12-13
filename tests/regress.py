@@ -107,6 +107,14 @@ t("string_compare", 'print("a" < "b", "b" <= "a", [1, 2] < [1, 3], "a" < "b" < "
 t("math_funcs", 'print(sqrt(16), round(sin(pi / 2), 3), clamp(5, 0, 3), lerp(0, 10, 0.25), atan2(1, 1) * 4 == pi, hypot(3, 4), sign(-2), round(deg(pi)), log(8, 2))', "4 1 3 2.5 True 5 -1 180 3")
 t("random_seeded", 'seed(42)\na = [randint(1, 6), random(), uniform(1, 2)]\nseed(42)\nb = [randint(1, 6), random(), uniform(1, 2)]\nprint(a == b, choice(["x"]), sorted(shuffled([3, 1, 2])))', "True x [1, 2, 3]")
 t("map_filter_zip", 'print(map(lambda x: x * 2, [1, 2]), filter(lambda x: x > 1, [1, 2, 3]), any([0, 1]), all([1, 0]), zip([1, 2], ["a", "b"]), enumerate(["a"], 1))', '[2, 4] [2, 3] True False [[1, "a"], [2, "b"]] [[1, "a"]]')
+t("fstring_basic", 'p = 3\ngap = 1.23456\nname = "카이"\nprint(f"P{p} {name} +{gap:.1f}초")', "P3 카이 +1.2초")
+t("fstring_specs", 'print(f"{1234567:,} {0.256:.1%} {5:03d} {-3:+d} {255:x} {83.456789:.2f} {2.5:8.3f}|{"ab":>4}|{"ab":<4}|{"x":^5}|{{}}")', "1,234,567 25.6% 005 -3 ff 83.46    2.500|  ab|ab  |  x  |{}")
+t("fstring_exprs", "xs = [1, 2]\nd = {'k': 'v'}\nprint(f'{xs[0] + 1} {d[\"k\"]} {len(xs)} {xs}')", '2 v 2 [1, 2]')
+t("fstring_bad_spec", 'print(f"{1:zz}")', None, "Bad format spec")
+t("quotes_triple", "s = 'one'\nt = \"\"\"a\nb \"q\" ok\"\"\"\nprint(s, t)", 'one a\nb "q" ok')
+t("slices", 'xs = [0, 1, 2, 3, 4, 5]\nprint(xs[1:3], xs[:2], xs[3:], xs[-2:], xs[::2], xs[::-1], xs[4:1:-1])\nt = "한글abc"\nprint(t[1:3], t[::-1], t[-3:])', "[1, 2] [0, 1] [3, 4, 5] [4, 5] [0, 2, 4] [5, 4, 3, 2, 1, 0] [4, 3, 2]\n글a cba글한 abc")
+t("format_fn", 'print(format(3.14159, ".2f"), format("hi", ">4"))', "3.14   hi")
+t("bitwise", 'print(5 & 3, 5 | 3, 1 << 4, 256 >> 2, ~0, 6 & 3 == 2, 1 | 2 + 4)', "1 7 16 64 -1 True 7")
 fails = 0
 for name, code, expect, err, args in T:
     p = os.path.join(TMP, f"{name}.nova")

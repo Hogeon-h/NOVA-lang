@@ -18,7 +18,10 @@ typedef enum {
     EXPR_CALL,
     EXPR_TERNARY,
     EXPR_LAMBDA,
-    EXPR_DICT /* list_literal.items 에 키, 값, 키, 값 … */
+    EXPR_DICT, /* list_literal.items 에 키, 값, 키, 값 … */
+    EXPR_FSTRING,
+    EXPR_SLICE,
+    EXPR_LISTCOMP
 } NovaExprKind;
 
 typedef struct NovaExpr NovaExpr;
@@ -87,6 +90,25 @@ struct NovaExpr {
             int param_count;
             NovaExpr* body_expr;
         } lambda_expr;
+        struct {
+            NovaExpr** parts; /* 글자 부분은 EXPR_LITERAL_STRING */
+            char** specs;     /* {x:.1f} 의 ".1f" (없으면 NULL) */
+            int count;
+        } fstring;
+        struct {
+            NovaExpr* target;
+            NovaExpr* start; /* 없으면 NULL */
+            NovaExpr* end;
+            NovaExpr* step;
+        } slice;
+        struct {
+            NovaExpr* elem;     /* [elem for var in iter if cond] */
+            const char** vars;  /* for a, b in ... 처럼 여러 개 가능 */
+            int* var_lens;
+            int var_count;
+            NovaExpr* iter;
+            NovaExpr* cond;     /* 없으면 NULL */
+        } listcomp;
     } as;
 };
 
