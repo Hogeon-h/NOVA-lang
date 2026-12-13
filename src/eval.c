@@ -160,20 +160,26 @@ static int instance_set_prop(NovaEvaluator* eval, NovaInstance* inst,
     return 1;
 }
 
-static const NovaStmt* class_find_method(const NovaClass* cls, const char* name, int len) {
-    if (!cls || !cls->decl || cls->decl->kind != STMT_CLASS_DEF) return NULL;
-    NovaStmt* const* methods = cls->decl->as.class_def.methods;
-    int count = cls->decl->as.class_def.method_count;
-    for (int i = 0; i < count; i++) {
-        const NovaStmt* m = methods[i];
-        if (m && m->kind == STMT_FUNC_DEF &&
-            m->as.func_def.name_length == len &&
-            strncmp(m->as.func_def.name_start, name, (size_t)len) == 0) {
-            return m;
+/* 메서드 찾기: 자기 클래스 → 부모 → 그 부모 … (owner 에 찾은 클래스) */
+static const NovaStmt* class_find_method_owner(const NovaClass* cls, const char* name, int len, const NovaClass** owner) {
+    for (int depth = 0; cls && depth < 64; cls = cls->base, depth++) {
+        if (!cls->decl || cls->decl->kind != STMT_CLASS_DEF) continue;
+        NovaStmt* const* methods = cls->decl->as.class_def.methods;
+        int count = cls->decl->as.class_def.method_count;
+        for (int i = 0; i < count; i++) {
+            const NovaStmt* m = methods[i];
+            if (m && m->kind == STMT_FUNC_DEF &&
+                m->as.func_def.name_length == len &&
+                strncmp(m->as.func_def.name_start, name, (size_t)len) == 0) {
+                if (owner) *owner = cls;
+                return m;
+            }
         }
     }
     return NULL;
 }
+
+
 
 static int instance_get_prop_or_method(NovaEvaluator* eval, NovaValue target,
                                      const char* name, int len,
@@ -188,9 +194,10 @@ static int instance_get_prop_or_method(NovaEvaluator* eval, NovaValue target,
         *out = nova_clone_value(inst->prop_values[idx]);
         return 1;
     }
-    const NovaStmt* method_decl = class_find_method(inst->klass, name, len);
+    const NovaClass* owner = inst->klass;
+    const NovaStmt* method_decl = class_find_method_owner(inst->klass, name, len, &owner);
     if (method_decl) {
-        NovaEnv* m_closure = inst->klass ? inst->klass->closure : eval->globals;
+        NovaEnv* m_closure = owner && owner->closure ? owner->closure : eval->globals;
         NovaValue fn_val = nova_val_func(method_decl, m_closure);
         *out = make_bound_method_value(target, fn_val);
         nova_free_value(&fn_val);
@@ -2043,9 +2050,10 @@ static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
             runtime_error(eval, line, "Out of memory creating class instance");
             return nova_val_none();
         }
-        const NovaStmt* init_decl = class_find_method(cls, "init", 4);
+        const NovaClass* init_owner = cls;
+        const NovaStmt* init_decl = class_find_method_owner(cls, "init", 4, &init_owner);
         if (init_decl) {
-            NovaValue init_fn = nova_val_func(init_decl, cls->closure ? cls->closure : eval->globals);
+            NovaValue init_fn = nova_val_func(init_decl, init_owner->closure ? init_owner->closure : eval->globals);
             NovaValue bound_init = make_bound_method_value(inst_val, init_fn);
             nova_free_value(&init_fn);
             NovaValue init_ret = call_value_kw_impl(eval, bound_init, argc, argv,
@@ -2352,6 +2360,7 @@ static const char* builtin_method_name(NovaValueKind k, const char* name, int le
 static int try_builtin_method(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr, NovaValue* out) {
     const NovaExpr* callee = expr->as.call.callee;
     const NovaExpr* target = callee->as.prop.target;
+    if (target && target->kind == EXPR_SUPER) return 0; /* super().m(...) 는 원래 길로 */
     int pure = is_pure_lvalue(target);
     NovaValue tv = eval_expr(eval, env, target);
     if (eval->had_error) {
@@ -3906,6 +3915,9 @@ static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             }
             return out;
         }
+        case EXPR_SUPER:
+            runtime_error(eval, expr->line, "Use super().method(...)");
+            return nova_val_none();
         case EXPR_LISTCOMP: {
             NovaValue it = eval_expr(eval, env, expr->as.listcomp.iter);
             if (eval->had_error) {
@@ -4181,12 +4193,51 @@ static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             return result;
         }
         case EXPR_GET_PROP: {
+            if (expr->as.prop.target && expr->as.prop.target->kind == EXPR_SUPER) {
+                /* super().m: 지금 클래스의 부모에서 m 을 찾아 self 에 묶는다 */
+                const NovaExpr* sp = expr->as.prop.target;
+                NovaValue cv = nova_val_none(), sv = nova_val_none(), result = nova_val_none();
+                env_get_in_eval(eval, env, sp->as.super_ref.class_name, sp->as.super_ref.class_len, &cv);
+                env_get_in_eval(eval, env, sp->as.super_ref.self_name, sp->as.super_ref.self_len, &sv);
+                const NovaClass* owner = NULL;
+                const NovaStmt* m = (cv.kind == VAL_CLASS && cv.as.class_val)
+                                        ? class_find_method_owner(cv.as.class_val->base, expr->as.prop.name_start,
+                                                                  expr->as.prop.name_length, &owner)
+                                        : NULL;
+                if (!m || sv.kind != VAL_INSTANCE) {
+                    char msg[160];
+                    snprintf(msg, sizeof msg, "super() has no method '%.*s'", expr->as.prop.name_length, expr->as.prop.name_start);
+                    runtime_error(eval, expr->line, msg);
+                } else {
+                    NovaValue fn = nova_val_func(m, owner->closure ? owner->closure : eval->globals);
+                    result = make_bound_method_value(sv, fn);
+                    nova_free_value(&fn);
+                }
+                nova_free_value(&cv);
+                nova_free_value(&sv);
+                return result;
+            }
             NovaValue target = eval_expr(eval, env, expr->as.prop.target);
             if (eval->had_error) {
                 nova_free_value(&target);
                 return nova_val_none();
             }
             NovaValue result = nova_val_none();
+            if (target.kind == VAL_CLASS && target.as.class_val) {
+                /* Class.method: 묶지 않은 함수 (A.init(self, ...) 처럼 직접 부를 때) */
+                const NovaClass* owner = NULL;
+                const NovaStmt* m = class_find_method_owner(target.as.class_val, expr->as.prop.name_start,
+                                                            expr->as.prop.name_length, &owner);
+                if (m) {
+                    result = nova_val_func(m, owner->closure ? owner->closure : eval->globals);
+                } else {
+                    char msg[160];
+                    snprintf(msg, sizeof msg, "Class has no method '%.*s'", expr->as.prop.name_length, expr->as.prop.name_start);
+                    runtime_error(eval, expr->line, msg);
+                }
+                nova_free_value(&target);
+                return result;
+            }
             if (target.kind == VAL_DICT && target.as.dict_val) {
                 /* d.name == d["name"] (enum · 설정 dict 용) */
                 NovaValue k = nova_val_string_n(expr->as.prop.name_start, expr->as.prop.name_length);
@@ -4471,6 +4522,64 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
         case STMT_IMPORT:
             nova_exec_import(eval, stmt->as.import_stmt.path, stmt->line);
             return exec_normal(nova_val_none());
+
+        case STMT_THROW:
+        case STMT_ASSERT: {
+            NovaValue v = eval_expr(eval, env, stmt->as.throw_stmt.value);
+            if (eval->had_error) {
+                nova_free_value(&v);
+                return exec_normal(nova_val_none());
+            }
+            if (stmt->kind == STMT_ASSERT && is_truthy(v)) {
+                nova_free_value(&v);
+                return exec_normal(nova_val_none());
+            }
+            NovaValue mv = nova_val_none();
+            if (stmt->kind == STMT_ASSERT && stmt->as.throw_stmt.message) {
+                mv = eval_expr(eval, env, stmt->as.throw_stmt.message);
+                if (eval->had_error) {
+                    nova_free_value(&mv);
+                    nova_free_value(&v);
+                    return exec_normal(nova_val_none());
+                }
+            }
+            NovaStrBuf sb;
+            nova_sb_init(&sb);
+            if (stmt->kind == STMT_ASSERT) {
+                nova_sb_append_cstr(&sb, "Assertion failed");
+                if (mv.kind != VAL_NONE) {
+                    nova_sb_append_cstr(&sb, ": ");
+                    value_append(&sb, mv, 0, 0);
+                }
+            } else {
+                value_append(&sb, v, 0, 0); /* throw 값 → 오류 메시지 (catch e 의 e) */
+            }
+            char* msg = nova_sb_take(&sb, NULL);
+            runtime_error(eval, stmt->line, msg ? msg : "Error");
+            free(msg);
+            nova_free_value(&mv);
+            nova_free_value(&v);
+            return exec_normal(nova_val_none());
+        }
+
+        case STMT_MATCH: {
+            NovaValue subj = eval_expr(eval, env, stmt->as.match_stmt.subject);
+            NovaExecResult res = exec_normal(nova_val_none());
+            for (int i = 0; !eval->had_error && i < stmt->as.match_stmt.case_count; i++) {
+                int hit = stmt->as.match_stmt.pattern_counts[i] == 0; /* case _ */
+                for (int k = 0; !hit && !eval->had_error && k < stmt->as.match_stmt.pattern_counts[i]; k++) {
+                    NovaValue pv = eval_expr(eval, env, stmt->as.match_stmt.patterns[i][k]);
+                    hit = !eval->had_error && values_equal(subj, pv);
+                    nova_free_value(&pv);
+                }
+                if (hit) {
+                    res = exec_stmt(eval, env, stmt->as.match_stmt.bodies[i]);
+                    break;
+                }
+            }
+            nova_free_value(&subj);
+            return res;
+        }
 
         case STMT_MULTI_ASSIGN: {
             /* 오른쪽을 다 계산한 뒤에 넣는다 → a, b = b, a 가 된다 */
@@ -4957,7 +5066,23 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
         }
 
         case STMT_CLASS_DEF: {
+            NovaClass* base = NULL;
+            if (stmt->as.class_def.base) {
+                NovaValue bv = eval_expr(eval, env, stmt->as.class_def.base);
+                if (!eval->had_error && (bv.kind != VAL_CLASS || !bv.as.class_val)) {
+                    runtime_error(eval, stmt->line, "Base class must be a class");
+                }
+                if (eval->had_error) {
+                    nova_free_value(&bv);
+                    return exec_normal(nova_val_none());
+                }
+                base = bv.as.class_val;
+                base->ref_count++;
+                nova_free_value(&bv);
+            }
             NovaValue cls_val = make_class_value(stmt, env);
+            if (cls_val.kind == VAL_CLASS) cls_val.as.class_val->base = base;
+            else if (base) nova_free_value(&(NovaValue){.kind = VAL_CLASS, .as.class_val = base});
             env_set_local(env, stmt->as.class_def.name_start, stmt->as.class_def.name_length, cls_val);
             nova_free_value(&cls_val);
             return exec_normal(nova_val_none());

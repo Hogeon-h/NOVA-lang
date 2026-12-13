@@ -389,6 +389,17 @@ static NovaValue n_format(NovaEvaluator* eval, int argc, const NovaValue* argv, 
     return r;
 }
 
+/* isinstance(값, 클래스): 그 클래스나 자식 클래스의 객체인지 */
+static NovaValue n_isinstance(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    if (argc != 2 || argv[1].kind != VAL_CLASS) return fail(eval, "isinstance(value, Class) takes a value and a class");
+    if (argv[0].kind != VAL_INSTANCE || !argv[0].as.instance_val) return nova_val_bool(0);
+    for (const NovaClass* c = argv[0].as.instance_val->klass; c; c = c->base) {
+        if (c == argv[1].as.class_val) return nova_val_bool(1);
+    }
+    return nova_val_bool(0);
+}
+
 /* ---------------- 등록 ---------------- */
 
 void nova_host_set_seed(NovaEvaluator* eval, unsigned long long seed) {
@@ -411,7 +422,7 @@ void nova_stdlib_register(NovaEvaluator* eval) {
         {"random", n_random}, {"uniform", n_uniform}, {"randint", n_randint}, {"choice", n_choice},
         {"shuffled", n_shuffled}, {"seed", n_seed},
         {"map", n_map}, {"filter", n_filter}, {"any", n_any}, {"all", n_all}, {"zip", n_zip},
-        {"enumerate", n_enumerate}, {"format", n_format},
+        {"enumerate", n_enumerate}, {"format", n_format}, {"isinstance", n_isinstance},
     };
     for (size_t i = 0; i < sizeof fns / sizeof fns[0]; i++) nova_host_register_fn(eval, fns[i].name, fns[i].fn);
     nova_host_set_number(eval, "pi", M_PI);

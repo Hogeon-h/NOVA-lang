@@ -52,6 +52,7 @@ struct NovaClass {
     NovaEnv* closure;
     const NovaStmt* decl; /* STMT_CLASS_DEF */
     int ref_count;
+    NovaClass* base;      /* class B(A): 의 A (없으면 NULL) */
 };
 
 struct NovaInstance {

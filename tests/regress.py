@@ -132,6 +132,14 @@ t("const", 'const LIMIT = 3\nmake shadow():\n    LIMIT = 99\n    return LIMIT\np
 t("dict_prop", 'cfg = {"grip": 1.2}\nprint(cfg.grip)', "1.2")
 t("import_ok", 'import "helper_mod.nova"\nimport "helper_mod.nova"\nprint(twice(21), MOD_LIMIT)', "42 7")
 t("import_escape", 'import "../x.nova"', None, "relative file")
+t("inherit_super", 'class Car:\n    make init(self, name):\n        self.name = name\n    make describe(self):\n        return self.name\nclass F1(Car):\n    make init(self, name, drs):\n        super().init(name)\n        self.drs = drs\n    make describe(self):\n        return super().describe() + (" DRS" if self.drs else "")\nc = F1("ORN", True)\nprint(c.describe(), isinstance(c, Car), isinstance(Car("a"), F1))', "ORN DRS True False")
+t("inherit_chain_pass", 'class A:\n    make hi(self):\n        return "a"\nclass B(A):\n    pass\nclass C(B):\n    make hi(self):\n        return "c+" + super().hi()\nprint(C().hi(), B().hi())', "c+a a")
+t("class_method_ref", 'class A:\n    make init(self):\n        self.n = 1\n    make inc(self):\n        self.n += 1\na = A()\nA.inc(a)\nprint(a.n)', "2")
+t("match", 'make f(t):\n    match t:\n        case "S" | "M":\n            return "dry"\n        case "I", "W":\n            return "wet"\n        case _:\n            return "?"\nprint(f("S"), f("W"), f("X"))\nmatch = 5\nprint(match)', "dry wet ?\n5")
+t("match_enum", 'enum Mode:\n    ARCADE\n    SIM\nmatch Mode.SIM:\n    case Mode.ARCADE:\n        print("a")\n    case Mode.SIM:\n        print("s")', "s")
+t("throw_catch", 'try:\n    throw "bad tyre"\ncatch e:\n    print(e)\nmake v(x):\n    if x < 0:\n        throw f"negative: {x}"\ntry:\n    v(-2)\ncatch e:\n    print(e)', "bad tyre\nnegative: -2")
+t("throw_uncaught", 'throw "boom"', None, "boom")
+t("assert", 'assert True\ntry:\n    assert 1 == 2, "math"\ncatch e:\n    print(e)', "Assertion failed: math")
 fails = 0
 for name, code, expect, err, args in T:
     p = os.path.join(TMP, f"{name}.nova")

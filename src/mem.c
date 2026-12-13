@@ -14,7 +14,9 @@ static void nova_class_release(NovaClass* cls) {
     free(cls->name);
     nova_env_release(cls->closure);
     if (cls->decl) nova_free_stmt((NovaStmt*)cls->decl);
+    NovaClass* base = cls->base;
     free(cls);
+    nova_class_release(base);
 }
 
 static void nova_instance_release(NovaInstance* inst) {
