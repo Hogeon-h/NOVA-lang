@@ -1,6 +1,7 @@
 #include "nova_host.h"
 #include "lexer.h"
 #include "parser.h"
+#include "mem.h"
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -283,4 +284,11 @@ int nova_host_call_func(NovaEvaluator* eval, const char* func_name,
 void nova_host_set_step_limit(NovaEvaluator* eval, long long max_steps) {
     if (!eval) return;
     eval->max_steps = max_steps > 0 ? max_steps : 0;
+}
+
+/* import "파일.nova" 기준 폴더. NULL 이면 import 끔 (기본) */
+void nova_host_set_import_dir(NovaEvaluator* eval, const char* dir) {
+    if (!eval) return;
+    free((void*)eval->import_dir);
+    eval->import_dir = dir ? nova_dup_n(dir, (int)strlen(dir)) : NULL;
 }

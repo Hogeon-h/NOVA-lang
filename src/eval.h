@@ -98,6 +98,8 @@ struct NovaEnv {
     NovaValue* values;
     int count;
     int capacity;
+    char** consts;   /* const 로 만든 이름 (다시 넣으면 오류) */
+    int const_count;
 };
 
 struct NovaEvaluator {

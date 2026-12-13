@@ -335,6 +335,10 @@ void nova_env_clear_entries(NovaEnv* env) {
         nova_free_value(&values[i]);
     }
     free(names);
+    for (int i = 0; i < env->const_count; i++) free(env->consts[i]);
+    free(env->consts);
+    env->consts = NULL;
+    env->const_count = 0;
     free(values);
 }
 

@@ -130,7 +130,9 @@ typedef enum {
     STMT_CLASS_DEF,
     STMT_TRY_CATCH,
     STMT_BLOCK,
-    STMT_MULTI_ASSIGN
+    STMT_MULTI_ASSIGN,
+    STMT_ENUM,
+    STMT_IMPORT
 } NovaStmtKind;
 
 struct NovaStmt {
@@ -144,7 +146,20 @@ struct NovaStmt {
             int name_length;
             NovaTokenType op; /* TOK_ASSIGN, TOK_PLUS_EQ, TOK_MINUS_EQ, TOK_STAR_EQ, TOK_SLASH_EQ, TOK_DSLASH_EQ, TOK_PERCENT_EQ */
             NovaExpr* value;
+            int is_const;     /* const NAME = ... */
         } assign;
+        struct {
+            const char* name;
+            int name_len;
+            const char** members;
+            int* member_lens;
+            NovaExpr** values; /* 없으면 NULL (앞 값 + 1, 처음은 0) */
+            int count;
+        } enum_def;
+        struct {
+            char* path;
+            int path_len;
+        } import_stmt;
         struct {
             const char** names; /* a, b = ... */
             int* lens;

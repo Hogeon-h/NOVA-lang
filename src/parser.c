@@ -2067,6 +2067,117 @@ static NovaStmt* parse_simple_or_assign(NovaParser* parser) {
     return stmt;
 }
 
+/* 다음 토큰 미리 보기 (렉서 상태를 복사해서) */
+static NovaTokenType peek_next_type(NovaParser* parser) {
+    NovaLexer copy = *parser->lexer;
+    return nova_lexer_next(&copy).type;
+}
+
+/* const NAME = 값 */
+static NovaStmt* parse_const_stmt(NovaParser* parser) {
+    int line = parser->current.line;
+    advance_tok(parser); /* const */
+    consume(parser, TOK_IDENT, "Expected name after 'const'");
+    if (parser->had_error) return NULL;
+    NovaToken name = parser->previous;
+    consume(parser, TOK_ASSIGN, "Expected '=' after const name");
+    NovaExpr* value = parser->had_error ? NULL : parse_expr(parser);
+    if (value && !parser->had_error) value = parse_tuple_rest(parser, value);
+    NovaStmt* st = (value && !parser->had_error) ? new_stmt(STMT_ASSIGN, line) : NULL;
+    if (!st) {
+        parser->had_error = 1;
+        free_expr(value);
+        return NULL;
+    }
+    st->as.assign.name_start = dup_token_str(name.start, name.length);
+    st->as.assign.name_length = name.length;
+    st->as.assign.op = TOK_ASSIGN;
+    st->as.assign.value = value;
+    st->as.assign.is_const = 1;
+    if (check(parser, TOK_NEWLINE)) advance_tok(parser);
+    return st;
+}
+
+/* enum Tyre:
+       SOFT
+       MEDIUM = 5     → Tyre.SOFT == 0, Tyre.MEDIUM == 5, 다음은 6 */
+static NovaStmt* parse_enum_stmt(NovaParser* parser) {
+    int line = parser->current.line;
+    advance_tok(parser); /* enum */
+    consume(parser, TOK_IDENT, "Expected enum name");
+    if (parser->had_error) return NULL;
+    NovaToken name = parser->previous;
+    consume(parser, TOK_COLON, "Expected ':' after enum name");
+    if (parser->had_error) return NULL;
+    while (match_tok(parser, TOK_NEWLINE)) {}
+    consume(parser, TOK_INDENT, "Expected indented enum members");
+    if (parser->had_error) return NULL;
+    NovaStmt* st = new_stmt(STMT_ENUM, line);
+    if (!st) {
+        parser->had_error = 1;
+        return NULL;
+    }
+    st->as.enum_def.name = dup_token_str(name.start, name.length);
+    st->as.enum_def.name_len = name.length;
+    while (!parser->had_error && !check(parser, TOK_DEDENT) && !check(parser, TOK_EOF)) {
+        if (match_tok(parser, TOK_NEWLINE)) continue;
+        consume(parser, TOK_IDENT, "Expected enum member name");
+        if (parser->had_error) break;
+        NovaToken m = parser->previous;
+        NovaExpr* v = NULL;
+        if (match_tok(parser, TOK_ASSIGN)) {
+            v = parse_expr(parser);
+            if (!v || parser->had_error) {
+                free_expr(v);
+                break;
+            }
+        }
+        int n = st->as.enum_def.count;
+        const char** mm = (const char**)realloc((void*)st->as.enum_def.members, sizeof(char*) * (size_t)(n + 1));
+        int* ml = mm ? (int*)realloc(st->as.enum_def.member_lens, sizeof(int) * (size_t)(n + 1)) : NULL;
+        if (mm) st->as.enum_def.members = mm;
+        if (ml) st->as.enum_def.member_lens = ml;
+        NovaExpr** mv = ml ? (NovaExpr**)realloc(st->as.enum_def.values, sizeof(NovaExpr*) * (size_t)(n + 1)) : NULL;
+        if (!mv) {
+            free_expr(v);
+            parser->had_error = 1;
+            break;
+        }
+        st->as.enum_def.values = mv;
+        st->as.enum_def.members[n] = dup_token_str(m.start, m.length);
+        st->as.enum_def.member_lens[n] = m.length;
+        st->as.enum_def.values[n] = v;
+        st->as.enum_def.count = n + 1;
+        if (!check(parser, TOK_DEDENT) && !check(parser, TOK_EOF)) {
+            if (!match_tok(parser, TOK_COMMA)) consume(parser, TOK_NEWLINE, "Expected new line after enum member");
+        }
+    }
+    if (!parser->had_error) match_tok(parser, TOK_DEDENT);
+    if (parser->had_error) {
+        nova_free_stmt(st);
+        return NULL;
+    }
+    return st;
+}
+
+/* import "파일.nova" : 그 파일을 한 번만 실행해서 함수 · 값을 쓰게 한다 */
+static NovaStmt* parse_import_stmt(NovaParser* parser) {
+    int line = parser->current.line;
+    advance_tok(parser); /* import */
+    consume(parser, TOK_STRING, "Expected a file name string after 'import'");
+    if (parser->had_error) return NULL;
+    NovaToken t = parser->previous;
+    NovaStmt* st = new_stmt(STMT_IMPORT, line);
+    if (!st) {
+        parser->had_error = 1;
+        return NULL;
+    }
+    st->as.import_stmt.path = dup_token_str(t.start + 1, t.length - 2);
+    st->as.import_stmt.path_len = t.length - 2;
+    if (check(parser, TOK_NEWLINE)) advance_tok(parser);
+    return st;
+}
+
 static NovaStmt* parse_statement(NovaParser* parser) {
     if (match_tok(parser, TOK_MAKE)) {
         return parse_make_func(parser);
@@ -2080,6 +2191,15 @@ static NovaStmt* parse_statement(NovaParser* parser) {
     if (token_is_ident_named(&parser->current, "global")) {
         advance_tok(parser);
         return parse_global_stmt(parser);
+    }
+    if (token_is_ident_named(&parser->current, "const") && peek_next_type(parser) == TOK_IDENT) {
+        return parse_const_stmt(parser);
+    }
+    if (token_is_ident_named(&parser->current, "enum") && peek_next_type(parser) == TOK_IDENT) {
+        return parse_enum_stmt(parser);
+    }
+    if (token_is_ident_named(&parser->current, "import") && peek_next_type(parser) == TOK_STRING) {
+        return parse_import_stmt(parser);
     }
     if (match_tok(parser, TOK_IF)) {
         return parse_if_stmt(parser);
@@ -2266,7 +2386,9 @@ static void print_stmt(const NovaStmt* stmt, int indent) {
     print_indent(indent);
     switch (stmt->kind) {
         case STMT_MULTI_ASSIGN:
-            printf("(multi-assign)\n");
+        case STMT_ENUM:
+        case STMT_IMPORT:
+            printf("(stmt)\n");
             break;
         case STMT_EXPR:
             print_expr(stmt->as.expr);
@@ -2581,6 +2703,19 @@ void nova_free_stmt(NovaStmt* stmt) {
             for (int i = 0; i < stmt->as.for_stmt.more_count; i++) free((void*)stmt->as.for_stmt.more_vars[i]);
             free((void*)stmt->as.for_stmt.more_vars);
             free(stmt->as.for_stmt.more_lens);
+            break;
+        case STMT_ENUM:
+            free((void*)stmt->as.enum_def.name);
+            for (int i = 0; i < stmt->as.enum_def.count; i++) {
+                free((void*)stmt->as.enum_def.members[i]);
+                free_expr(stmt->as.enum_def.values[i]);
+            }
+            free((void*)stmt->as.enum_def.members);
+            free(stmt->as.enum_def.member_lens);
+            free(stmt->as.enum_def.values);
+            break;
+        case STMT_IMPORT:
+            free(stmt->as.import_stmt.path);
             break;
         case STMT_MULTI_ASSIGN:
             for (int i = 0; i < stmt->as.multi_assign.count; i++) {

@@ -3,6 +3,8 @@
 import subprocess, sys, os, tempfile
 BIN = sys.argv[1] if len(sys.argv) > 1 else './nova_asan'
 TMP = tempfile.mkdtemp(prefix='nova_regress_')
+# import 테스트용 파일
+open(os.path.join(TMP, 'helper_mod.nova'), 'w').write('make twice(x):\n    return x * 2\nconst MOD_LIMIT = 7\n')
 T = []
 def t(name, code, expect, err=None, args=()):
     T.append((name, code, expect, err, args))
@@ -121,6 +123,15 @@ t("return_tuple", 'make mm(xs):\n    return min(xs), max(xs)\nlo, hi = mm([3, 1,
 t("unpack_mismatch", 'a, b = [1, 2, 3]', None, "Cannot unpack")
 t("listcomp", 'x = 10\nprint([x * x for x in range(5)], x)\nprint([n for n in [1, 2, 3, 4] if n % 2 == 0], [k for k in {"g": 1}], [c for c in "한글"], [a + b for a, b in [[1, 2], [3, 4]]])', '[0, 1, 4, 9, 16] 10\n[2, 4] ["g"] ["한", "글"] [3, 7]')
 t("listcomp_in_func", 'make f():\n    m = 3\n    return [i * m for i in range(3) if i != 1]\nprint(f())', "[0, 6]")
+t("methods_list", 'xs = [3, 1, 2]\nxs.push(4)\nxs.append(5)\nxs.sort()\nprint(xs, xs.len(), xs.contains(2), xs.pop(), xs, [1, 2].map(lambda x: x * 10))', "[1, 2, 3, 4, 5] 5 True 5 [1, 2, 3, 4] [10, 20]")
+t("methods_str_dict", 's = "Hello, 한글"\nprint(s.upper(), s.split(", "), "-".join(["a", "b"]), "  x ".strip(), s.starts_with("He"))\nd = {"a": 1}\nprint(d.keys(), d.get("z", 9))', 'HELLO, 한글 ["Hello", "한글"] a-b x True\n["a"] 9')
+t("methods_on_props_temps", 'class C:\n    make init(self):\n        self.laps = []\n    make add(self, t):\n        self.laps.push(t)\n        return self\nc = C()\nc.add(90.1).add(89.5)\nmake mk():\n    return [5, 4]\ngrid = [[1], [2]]\ngrid[1].push(3)\nprint(c.laps, c.laps.max(), mk().sorted(), grid)', "[90.1, 89.5] 90.1 [4, 5] [[1], [2, 3]]")
+t("method_unknown", 'print([1].nope())', None, "has no method")
+t("enum", 'enum Tyre:\n    SOFT\n    MEDIUM\n    HARD = 10\n    WET\nprint(Tyre.SOFT, Tyre.MEDIUM, Tyre.HARD, Tyre.WET, keys(Tyre))', '0 1 10 11 ["SOFT", "MEDIUM", "HARD", "WET"]')
+t("const", 'const LIMIT = 3\nmake shadow():\n    LIMIT = 99\n    return LIMIT\nprint(shadow(), LIMIT)\ntry:\n    LIMIT += 1\ncatch e:\n    print(e)', "99 3\nCannot change constant 'LIMIT'")
+t("dict_prop", 'cfg = {"grip": 1.2}\nprint(cfg.grip)', "1.2")
+t("import_ok", 'import "helper_mod.nova"\nimport "helper_mod.nova"\nprint(twice(21), MOD_LIMIT)', "42 7")
+t("import_escape", 'import "../x.nova"', None, "relative file")
 fails = 0
 for name, code, expect, err, args in T:
     p = os.path.join(TMP, f"{name}.nova")
