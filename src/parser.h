@@ -129,7 +129,8 @@ typedef enum {
     STMT_FUNC_DEF,
     STMT_CLASS_DEF,
     STMT_TRY_CATCH,
-    STMT_BLOCK
+    STMT_BLOCK,
+    STMT_MULTI_ASSIGN
 } NovaStmtKind;
 
 struct NovaStmt {
@@ -144,6 +145,12 @@ struct NovaStmt {
             NovaTokenType op; /* TOK_ASSIGN, TOK_PLUS_EQ, TOK_MINUS_EQ, TOK_STAR_EQ, TOK_SLASH_EQ, TOK_DSLASH_EQ, TOK_PERCENT_EQ */
             NovaExpr* value;
         } assign;
+        struct {
+            const char** names; /* a, b = ... */
+            int* lens;
+            int count;
+            NovaExpr* value;
+        } multi_assign;
         struct {
             NovaExpr* target;
             NovaExpr* index;
@@ -178,6 +185,9 @@ struct NovaStmt {
             int var_length;
             NovaExpr* iterable;
             NovaStmt* body; /* STMT_BLOCK */
+            const char** more_vars; /* for a, b in ...: var_start 가 a, 나머지가 여기 */
+            int* more_lens;
+            int more_count;
         } for_stmt;
         struct {
             const char* var_start;

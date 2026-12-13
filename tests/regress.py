@@ -115,6 +115,12 @@ t("quotes_triple", "s = 'one'\nt = \"\"\"a\nb \"q\" ok\"\"\"\nprint(s, t)", 'one
 t("slices", 'xs = [0, 1, 2, 3, 4, 5]\nprint(xs[1:3], xs[:2], xs[3:], xs[-2:], xs[::2], xs[::-1], xs[4:1:-1])\nt = "한글abc"\nprint(t[1:3], t[::-1], t[-3:])', "[1, 2] [0, 1] [3, 4, 5] [4, 5] [0, 2, 4] [5, 4, 3, 2, 1, 0] [4, 3, 2]\n글a cba글한 abc")
 t("format_fn", 'print(format(3.14159, ".2f"), format("hi", ">4"))', "3.14   hi")
 t("bitwise", 'print(5 & 3, 5 | 3, 1 << 4, 256 >> 2, ~0, 6 & 3 == 2, 1 | 2 + 4)', "1 7 16 64 -1 True 7")
+t("for_unpack", 'for i, x in enumerate(["a", "b"]):\n    print(i, x)\nfor k, v in items({"g": 1}):\n    print(k, v)', "0 a\n1 b\ng 1")
+t("multi_assign_swap", 'a, b = 1, 2\na, b = b, a\nprint(a, b)\nt = 1, 2\nprint(t)', "2 1\n[1, 2]")
+t("return_tuple", 'make mm(xs):\n    return min(xs), max(xs)\nlo, hi = mm([3, 1, 9])\nprint(lo, hi)', "1 9")
+t("unpack_mismatch", 'a, b = [1, 2, 3]', None, "Cannot unpack")
+t("listcomp", 'x = 10\nprint([x * x for x in range(5)], x)\nprint([n for n in [1, 2, 3, 4] if n % 2 == 0], [k for k in {"g": 1}], [c for c in "한글"], [a + b for a, b in [[1, 2], [3, 4]]])', '[0, 1, 4, 9, 16] 10\n[2, 4] ["g"] ["한", "글"] [3, 7]')
+t("listcomp_in_func", 'make f():\n    m = 3\n    return [i * m for i in range(3) if i != 1]\nprint(f())', "[0, 6]")
 fails = 0
 for name, code, expect, err, args in T:
     p = os.path.join(TMP, f"{name}.nova")

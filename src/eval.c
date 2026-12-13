@@ -51,6 +51,7 @@ static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStm
 static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt);
 static NOVA_NOINLINE NovaExecResult exec_for_lazy_range(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt, const NovaExpr* call);
 static int call_has_named_args(const NovaExpr* call);
+static int is_const_name(NovaEvaluator* eval, NovaEnv* env, const char* name, int len, int line);
 
 /* --- OOP / Lambda / Error Helpers --- */
 
@@ -3741,6 +3742,71 @@ static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             }
             return out;
         }
+        case EXPR_LISTCOMP: {
+            NovaValue it = eval_expr(eval, env, expr->as.listcomp.iter);
+            if (eval->had_error) {
+                nova_free_value(&it);
+                return nova_val_none();
+            }
+            /* 도는 대상: 리스트 · dict(키) · 문자열(글자) */
+            NovaList* src = NULL;
+            if (it.kind == VAL_LIST && it.as.list_val) {
+                src = nova_list_retain(it.as.list_val);
+            } else if (it.kind == VAL_DICT && it.as.dict_val) {
+                src = nova_list_new(it.as.dict_val->count + 1);
+                for (int i = 0; src && i < it.as.dict_val->count; i++) nova_list_append(src, it.as.dict_val->keys[i]);
+            } else if (it.kind == VAL_STRING) {
+                const char* cs = it.as.string_val.chars;
+                int bl = it.as.string_val.length;
+                src = nova_list_new(bl + 1);
+                for (int i = 0; src && i < bl;) {
+                    int cl = nova_utf8_char_len(cs, bl, i);
+                    NovaValue ch = nova_val_string_n(cs + i, cl);
+                    nova_list_append(src, ch);
+                    nova_free_value(&ch);
+                    i += cl;
+                }
+            }
+            nova_free_value(&it);
+            if (!src) {
+                runtime_error(eval, expr->line, "List comprehension needs a list, dict or string");
+                return nova_val_none();
+            }
+            /* 반복 변수는 안쪽 범위에 (밖의 같은 이름을 덮어쓰지 않음, Python 3 과 같음) */
+            NovaEnv* scope = nova_env_new(env);
+            NovaList* out = nova_list_new(src->count > 0 ? src->count : 1);
+            int nv = expr->as.listcomp.var_count;
+            for (int i = 0; scope && out && i < src->count && !eval->had_error; i++) {
+                NovaValue item = src->items[i];
+                if (nv == 1) {
+                    env_set_local(scope, expr->as.listcomp.vars[0], expr->as.listcomp.var_lens[0], item);
+                } else if (item.kind == VAL_LIST && item.as.list_val && item.as.list_val->count == nv) {
+                    for (int k = 0; k < nv; k++) {
+                        env_set_local(scope, expr->as.listcomp.vars[k], expr->as.listcomp.var_lens[k], item.as.list_val->items[k]);
+                    }
+                } else {
+                    runtime_error(eval, expr->line, "List comprehension cannot unpack item");
+                    break;
+                }
+                if (expr->as.listcomp.cond) {
+                    NovaValue c = eval_expr(eval, scope, expr->as.listcomp.cond);
+                    int keep = !eval->had_error && is_truthy(c);
+                    nova_free_value(&c);
+                    if (!keep) continue;
+                }
+                NovaValue v = eval_expr(eval, scope, expr->as.listcomp.elem);
+                if (!eval->had_error) nova_list_append(out, v);
+                nova_free_value(&v);
+            }
+            nova_list_release(src);
+            if (scope) nova_env_release(scope);
+            if (!out || !scope || eval->had_error) {
+                if (out) nova_list_release(out);
+                if (!eval->had_error) runtime_error(eval, expr->line, "Out of memory in list comprehension");
+                return nova_val_none();
+            }
+            return nova_val_list_take(out);
+        }
         case EXPR_FSTRING: {
             NovaStrBuf sb;
             nova_sb_init(&sb);
@@ -4186,6 +4252,28 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
             return exec_normal(nova_val_none());
         }
 
+        case STMT_MULTI_ASSIGN: {
+            /* 오른쪽을 다 계산한 뒤에 넣는다 → a, b = b, a 가 된다 */
+            NovaValue rhs = eval_expr(eval, env, stmt->as.multi_assign.value);
+            int n = stmt->as.multi_assign.count;
+            if (!eval->had_error) {
+                if (rhs.kind != VAL_LIST || !rhs.as.list_val || rhs.as.list_val->count != n) {
+                    char msg[96];
+                    snprintf(msg, sizeof msg, "Cannot unpack: expected %d values", n);
+                    runtime_error(eval, stmt->line, msg);
+                } else {
+                    for (int k = 0; k < n; k++) {
+                        const char* vn = stmt->as.multi_assign.names[k];
+                        int vl = stmt->as.multi_assign.lens[k];
+                        if (is_const_name(eval, env, vn, vl, stmt->line)) break;
+                        env_set_local(resolve_target_env_for_name(eval, env, vn, vl), vn, vl, rhs.as.list_val->items[k]);
+                    }
+                }
+            }
+            nova_free_value(&rhs);
+            return exec_normal(nova_val_none());
+        }
+
         case STMT_ASSIGN: {
             NovaValue rhs = eval_expr(eval, env, stmt->as.assign.value);
             if (eval->had_error) {
@@ -4431,7 +4519,7 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
                 it->as.call.callee->as.ident.length == 5 &&
                 strncmp(it->as.call.callee->as.ident.start, "range", 5) == 0 &&
                 it->as.call.arg_count >= 1 && it->as.call.arg_count <= 3 &&
-                !call_has_named_args(it)) {
+                !call_has_named_args(it) && stmt->as.for_stmt.more_count == 0) {
                 return exec_for_lazy_range(eval, env, stmt, it);
             }
             NovaValue iter_val = eval_expr(eval, env, stmt->as.for_stmt.iterable);
@@ -4465,8 +4553,25 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
                     for (int i = 0; i < list->count; i++) {
                         if (eval->had_error) break;
                         NovaValue elem = nova_clone_value(list->items[i]);
-                        env_set_local(loop_var_env, stmt->as.for_stmt.var_start,
-                                      stmt->as.for_stmt.var_length, elem);
+                        if (stmt->as.for_stmt.more_count > 0) {
+                            /* for a, b in [[1, 2], ...] */
+                            int want = stmt->as.for_stmt.more_count + 1;
+                            if (elem.kind != VAL_LIST || !elem.as.list_val || elem.as.list_val->count != want) {
+                                char msg[96];
+                                snprintf(msg, sizeof msg, "for loop expected items with %d values to unpack", want);
+                                runtime_error(eval, stmt->line, msg);
+                                nova_free_value(&elem);
+                                break;
+                            }
+                            for (int k = 0; k < want; k++) {
+                                const char* vn = k == 0 ? stmt->as.for_stmt.var_start : stmt->as.for_stmt.more_vars[k - 1];
+                                int vl = k == 0 ? stmt->as.for_stmt.var_length : stmt->as.for_stmt.more_lens[k - 1];
+                                env_set_local(resolve_target_env_for_name(eval, env, vn, vl), vn, vl, elem.as.list_val->items[k]);
+                            }
+                        } else {
+                            env_set_local(loop_var_env, stmt->as.for_stmt.var_start,
+                                          stmt->as.for_stmt.var_length, elem);
+                        }
                         nova_free_value(&elem);
 
                         NovaExecResult step = exec_stmt(eval, env, stmt->as.for_stmt.body);
@@ -4736,4 +4841,10 @@ NovaValue nova_eval_program(NovaEvaluator* eval, const NovaProgram* program) {
 }
 int nova_values_equal(NovaValue a, NovaValue b) {
     return values_equal(a, b);
+}
+
+/* const 로 만든 이름인지 (바꾸려 하면 오류). const 는 다음 단계에서 */
+static int is_const_name(NovaEvaluator* eval, NovaEnv* env, const char* name, int len, int line) {
+    (void)eval; (void)env; (void)name; (void)len; (void)line;
+    return 0;
 }
