@@ -1,13 +1,12 @@
-
 # NOVA
 
 **NOVA** is a lightweight, readable, Python-inspired scripting language designed for general-purpose programming and game engine integration.
 
 Built with **C**, NOVA aims to combine simple syntax with a portable runtime and flexible host-engine interoperability.
 
-> **Current Version:** v0.2.11 (Pre-release)
+> **Current Version:** v0.3.0 (Pre-release)
 
-> **Development Status:** NOVA currently supports dynamic typing, functions, closures, lambdas, classes, `try`/`catch`, keyword arguments, global declarations, lists, strings, control flow, built-in utilities, and C host integration. Its runtime includes reference-counted memory management and Copy-on-Write (CoW) list handling. Development is ongoing, with a focus on runtime stability, memory safety, and language improvements.
+> **Development Status:** NOVA currently supports dynamic typing, functions, closures, lambdas, classes with inheritance, `try`/`catch`/`throw`, `match`, keyword arguments, global declarations, constants and enums, modules (`import`), lists, dicts, UTF-8 strings with f-strings and slices, a standard library (math, seeded random, functional helpers), and C host integration. Its runtime includes reference-counted memory management, Copy-on-Write (CoW) lists and dicts, and host safety limits for recursion and infinite loops. Development is ongoing, with a focus on runtime stability, memory safety, and language improvements.
 
 ---
 
@@ -21,7 +20,7 @@ Built with **C**, NOVA aims to combine simple syntax with a portable runtime and
 
 ---
 
-## Language Features (v0.2.11)
+## Language Features (v0.3.0)
 
 ### 1. Syntax and Variables
 
@@ -324,7 +323,56 @@ The following features are under consideration or planned for future development
 
 - Error type definitions
 
+### Tooling
+
+- Cleaner parse error recovery (fewer follow-up errors after the first one)
+- Verified Windows (MSVC) builds
+
 Language design decisions may change as development progresses.
+
+---
+
+## Changelog
+
+### v0.3.0
+
+**Fixes**
+
+- Strings: `len`, indexing, slicing, `for`, `find` and `reverse` count characters, not bytes (`len("한글") == 2`)
+- Numbers print in the shortest exact form (`str(1234.5678)` was `"1234.57"`)
+- `%` follows Python (`-7 % 3 == 2`)
+- Number literals `1e20`, `2.5e-3`, `0xff`
+- `[]` and `{}` are false in conditions
+- Errors inside `try` (undefined variable, missing or unexpected argument) were printed and `catch e` got an old message
+- `pass` and docstrings allowed in a class body
+- `for i in range(huge)` no longer builds a list first (it could run out of memory); `range()` as a value is limited to 10 million items
+- `S_ISDIR` is defined when missing, so `nova_host.c` compiles with MSVC
+
+**New**
+
+- Dicts, f-strings and `format()`, `'...'` and `"""..."""` strings, slices
+- Method syntax: `xs.push(1)`, `s.upper()`, `d.keys()`
+- Math functions, seeded random (`nova_host_set_seed`), `sorted`/`sort`/`min`/`max` with `key=` and `reverse=`, `map`, `filter`, `any`, `all`, `zip`, `enumerate`
+- List comprehensions, unpacking (`for i, x in ...`, `a, b = b, a`, `return a, b`)
+- `match`/`case`, `throw`, `assert`
+- Class inheritance with `super()`, `Class.method(obj)`, `isinstance`
+- `const`, `enum`, `import "file.nova"` (`nova_host_set_import_dir`)
+- Bitwise operators, comparing strings and lists
+- Line breaks inside `()`, `[]` and `{}`
+- Step limit against infinite loops (`nova_host_set_step_limit`, CLI `--max-steps`)
+- `nova_raise()` for catchable errors from native functions
+- Regression suite: `make regress` (130 cases under ASan/UBSan/LSan)
+
+**Changed behavior**
+
+- `[]` and `{}` are false, `-7 % 3` is `2`, numbers print with more digits (`10 / 3` → `3.3333333333333335`)
+- `pi`, `e`, `inf` and standard library names (`keys`, `map`, `random`, ...) are predefined; a script can still define its own with the same name
+- `NovaEvaluator` has new fields; hosts that mirror the struct (for example from Rust) must update it
+
+### v0.2.11
+
+- `src/parser.c`: `synchronize_stmt()` no longer loops forever printing `Expected expression` when it cannot move past a statement boundary or line break; follow-up errors such as `Unexpected dedent` after a syntax error inside a block are reduced
+- The build compiles again, `lambda` no longer crashes, `False` is recognized, changes to nested lists and lists on objects are kept, deep recursion stops with an error instead of crashing, and a host error no longer blocks later calls
 
 ---
 
@@ -335,14 +383,20 @@ NOVA-lang/
 ├── README.md
 ├── Makefile
 ├── docs/
-│   └── spec-v0.1.md
+│   ├── spec-v0.1.md
+│   └── spec-v0.2.md
 ├── src/
-│   ├── main.c
-│   ├── lexer.c
-│   ├── parser.c
-│   ├── eval.c
-│   ├── mem.c
-│   └── nova_host.c
+│   ├── main.c        # CLI
+│   ├── lexer.c       # tokens
+│   ├── parser.c      # AST
+│   ├── eval.c        # evaluator
+│   ├── mem.c         # reference counting, values, environments
+│   ├── dict.c        # dict (ordered hash table)
+│   ├── nstr.c        # UTF-8, number formatting, string buffer
+│   ├── stdlib.c      # standard library (math, random, map/filter, ...)
+│   └── nova_host.c   # C host API
+├── tests/
+│   └── regress.py    # make regress
 └── examples/
     └── Sample NOVA scripts and test cases
 ```
@@ -360,7 +414,17 @@ Its runtime is organized around several core components:
 - **AST:** Represents program structure and expressions.
 - **Evaluator:** Executes parsed NOVA programs.
 - **Memory Manager:** Handles value ownership, reference counting, and memory cleanup.
+- **Standard Library:** Native functions registered at startup (math, random, dict and list helpers).
 - **Host API:** Provides communication between NOVA and external C applications.
+
+Build and test:
+
+```text
+make            # ./nova
+make asan       # ./nova_asan (ASan/UBSan/LSan)
+make test       # sanitizer checks
+make regress    # 130 regression cases
+```
 
 ---
 
@@ -373,4 +437,3 @@ The current focus is improving runtime reliability, strengthening memory managem
 The long-term goal is to provide a readable and flexible scripting language that developers can embed into their own applications and game engines.
 
 **NOVA is open for experimentation, testing, and development contributions.**
-src/parser.c: synchronize_stmt()가 구문 경계나 줄바꿈으로 넘어가지 못하고 제자리에서 Expected expression을 반복 출력하던 무한 루프를 막았고, 블록 내부 문법 오류 뒤 따라 나오던 Unexpected dedent 같은 2차 연쇄 오류도 줄였습니다.
