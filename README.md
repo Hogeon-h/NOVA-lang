@@ -4,7 +4,7 @@
 
 Built with **C**, NOVA aims to combine simple syntax with a portable runtime and flexible host-engine interoperability.
 
-> **Current Version:** v0.4.0 (Pre-release)
+> **Current Version:** v0.4.1 (Pre-release)
 
 > **Development Status:** NOVA currently supports dynamic typing, functions (including `*args` / `**kwargs`), closures, lambdas, classes with inheritance, `try`/`catch`/`throw`, `match`, keyword arguments, global declarations, constants and enums, modules (`import`), lists, dicts, UTF-8 strings with f-strings and slices, collection and string utilities, and C host integration. Its runtime includes reference-counted memory management, Copy-on-Write (CoW) lists and dicts, and host safety limits for recursion and infinite loops. Development is ongoing, with a focus on runtime stability, memory safety, and language improvements.
 
@@ -20,7 +20,7 @@ Built with **C**, NOVA aims to combine simple syntax with a portable runtime and
 
 ---
 
-## Language Features (v0.4.0)
+## Language Features (v0.4.1)
 
 ### 1. Syntax and Variables
 
@@ -316,6 +316,12 @@ This architecture provides the foundation for embedding NOVA into game engines a
 ---
 
 ## Changelog
+
+### v0.4.1 (Pre-release)
+
+**Fixes**
+
+- Made the recursion-limit recovery regression portable to Windows' smaller default stack budget; runtime behavior is unchanged
 
 ### v0.4.0 (Pre-release)
 

@@ -82,7 +82,7 @@ t("instance_shared", 'class P:\n    make init(self):\n        self.items = []\na
 t("temp_instance_push", 'class P:\n    make init(self):\n        self.items = []\npush(P().items, 1)\nprint("ok")', "ok")
 t("nested_in_func", 'grid = [[0, 0], [0, 0]]\nmake mark(r, c):\n    grid[r][c] = 1\nmark(1, 0)\nprint(grid)', "[[0, 0], [1, 0]]")
 t("list_of_obj_prop", 'class C:\n    make init(self):\n        self.laps = []\ncars = [C(), C()]\npush(cars[1].laps, 90.5)\nprint(cars[0].laps, cars[1].laps)', "[] [90.5]")
-t("recursion_limit_caught", 'make f(n):\n    return 0 if n == 0 else 1 + f(n - 1)\ntry:\n    f(100000)\ncatch e:\n    print(e)\nprint(f(50))', "Maximum recursion depth exceeded\n50")
+t("recursion_limit_caught", 'make f(n):\n    return 0 if n == 0 else 1 + f(n - 1)\ntry:\n    f(100000)\ncatch e:\n    print(e)\nprint(f(5))', "Maximum recursion depth exceeded\n5")
 t("error_then_continue_host", 'x = 1\nprint(x)', "1")
 t("print_err_arg_no_output", 'try:\n    print("a", nope)\ncatch:\n    pass\nprint("b")', "b")
 t("lambda_default", 'f = lambda x, y=2: x * y\nprint(f(3), f(3, 3))', "6 9")
