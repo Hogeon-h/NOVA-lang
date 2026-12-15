@@ -28,5 +28,11 @@ jobs:
         run: |
           $sources = Get-ChildItem src -Filter *.c | ForEach-Object { $_.FullName }
           cl /nologo /std:c11 /W4 /I src $sources /Fe:nova.exe
+      - name: Build and run C host API test
+        shell: pwsh
+        run: |
+          $coreSources = Get-ChildItem src -Filter *.c | Where-Object { $_.Name -ne 'main.c' } | ForEach-Object { $_.FullName }
+          cl /nologo /std:c11 /W4 /I src $coreSources tests/host_api.c /Fe:nova_host_test.exe
+          .\nova_host_test.exe
       - name: Run regression suite
         run: python tests/regress.py .\nova.exe

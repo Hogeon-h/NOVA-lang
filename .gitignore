@@ -1,5 +1,6 @@
 nova
 nova_asan
+nova_host_test_asan
 nova_lexer
 nova_parser
 *.o
