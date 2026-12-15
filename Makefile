@@ -2,10 +2,12 @@ CC      := gcc
 CFLAGS  := -std=c11 -Wall -Wextra -Isrc
 LDFLAGS := -lm
 SRCS    := $(wildcard src/*.c)
+CORE_SRCS := $(filter-out src/main.c,$(SRCS))
 TARGET  := nova
 ASAN_BIN:= nova_asan
+HOST_TEST_BIN := nova_host_test_asan
 
-.PHONY: all asan test regress clean
+.PHONY: all asan test host-test regress clean
 
 all: $(TARGET)
 
@@ -15,7 +17,7 @@ $(TARGET): $(SRCS)
 asan: $(SRCS)
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -g $(SRCS) $(LDFLAGS) -o $(ASAN_BIN)
 
-test: asan
+test: asan host-test
 	@set -e
 	@TMP_DIR=$$(mktemp -d); \
 	trap 'rm -rf "$$TMP_DIR"' EXIT; \
@@ -34,8 +36,14 @@ test: asan
 	grep -q "Invalid mixed indentation" "$$TMP_DIR/indent.log" || { echo "[FAIL] missing Invalid mixed indentation:"; cat "$$TMP_DIR/indent.log"; exit 1; }; \
 	echo "All tests passed under ASan/UBSan/LSan!"
 
+host-test: $(HOST_TEST_BIN)
+	./$(HOST_TEST_BIN)
+
+$(HOST_TEST_BIN): $(CORE_SRCS) tests/host_api.c
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -g $(CORE_SRCS) tests/host_api.c $(LDFLAGS) -o $@
+
 regress: asan
 	python3 tests/regress.py ./$(ASAN_BIN)
 
 clean:
-	rm -f $(TARGET) $(ASAN_BIN)
+	rm -f $(TARGET) $(ASAN_BIN) $(HOST_TEST_BIN)

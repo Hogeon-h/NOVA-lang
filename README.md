@@ -4,7 +4,7 @@
 
 Built with **C**, NOVA aims to combine simple syntax with a portable runtime and flexible host-engine interoperability.
 
-> **Current Version:** v0.4.1 (Pre-release)
+> **Current Version:** v0.4.2 (Pre-release)
 
 > **Development Status:** NOVA currently supports dynamic typing, functions (including `*args` / `**kwargs`), closures, lambdas, classes with inheritance, `try`/`catch`/`throw`, `match`, keyword arguments, global declarations, constants and enums, modules (`import`), lists, dicts, UTF-8 strings with f-strings and slices, collection and string utilities, and C host integration. Its runtime includes reference-counted memory management, Copy-on-Write (CoW) lists and dicts, and host safety limits for recursion and infinite loops. Development is ongoing, with a focus on runtime stability, memory safety, and language improvements.
 
@@ -20,7 +20,7 @@ Built with **C**, NOVA aims to combine simple syntax with a portable runtime and
 
 ---
 
-## Language Features (v0.4.1)
+## Language Features (v0.4.2)
 
 ### 1. Syntax and Variables
 
@@ -317,11 +317,20 @@ This architecture provides the foundation for embedding NOVA into game engines a
 
 ## Changelog
 
+### v0.4.2 (Pre-release)
+
+**Reliability and tooling**
+
+- Added a C host API integration test for typed error propagation, recovery on subsequent host calls, and preservation of the last error metadata
+- Run the host API test under ASan/UBSan/LSan with `make test`, and added a Windows MSVC build/run step to CI
+- Verified the host API test with Valgrind; no definite or indirect leaks detected
+
 ### v0.4.1 (Pre-release)
 
 **Fixes**
 
 - Made the recursion-limit recovery regression portable to Windows' smaller default stack budget; runtime behavior is unchanged
+- Added a C host API regression test for custom error type/code propagation, run by `make test` and Windows CI
 
 ### v0.4.0 (Pre-release)
 
@@ -404,7 +413,8 @@ NOVA-lang/
 │   ├── stdlib.c      # standard library (math, random, map/filter, ...)
 │   └── nova_host.c   # C host API
 ├── tests/
-│   └── regress.py    # make regress
+│   ├── regress.py    # make regress
+│   └── host_api.c    # C host API typed-error test
 └── examples/
     └── Sample NOVA scripts and test cases
 ```
@@ -431,6 +441,7 @@ Build and test:
 make            # ./nova
 make asan       # ./nova_asan (ASan/UBSan/LSan)
 make test       # sanitizer checks
+make host-test  # typed C host API test
 make regress    # regression suite
 ```
 
