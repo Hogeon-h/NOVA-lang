@@ -398,6 +398,90 @@ static int append_param_to_list(NovaParser* parser, const char*** params, int** 
     return 1;
 }
 
+static int parse_param_list_tail(NovaParser* parser, NovaTokenType stop_tok,
+                                 const char*** params, int** param_lens,
+                                 NovaExpr*** defaults, int* param_count,
+                                 const char** vararg_name, int* vararg_len,
+                                 const char** kwarg_name, int* kwarg_len) {
+    int seen_default = 0;
+    int seen_vararg = 0;
+    int seen_kwarg = 0;
+
+    while (!check(parser, stop_tok) && !check(parser, TOK_EOF)) {
+        if (match_tok(parser, TOK_STAR)) {
+            NovaToken star_tok = parser->previous;
+            if (seen_kwarg) {
+                error_at(parser, &star_tok, "*args parameter cannot follow **kwargs");
+                return 0;
+            }
+            if (seen_vararg) {
+                error_at(parser, &star_tok, "Duplicate *args parameter");
+                return 0;
+            }
+            consume(parser, TOK_IDENT, "Expected parameter name after '*'");
+            if (parser->had_error) return 0;
+            NovaToken name_tok = parser->previous;
+            if (check(parser, TOK_ASSIGN)) {
+                error_at(parser, &parser->current, "*args parameter cannot have a default value");
+                return 0;
+            }
+            char* copy = dup_token_str(name_tok.start, name_tok.length);
+            if (!copy) {
+                parser->had_error = 1;
+                return 0;
+            }
+            *vararg_name = copy;
+            *vararg_len = name_tok.length;
+            seen_vararg = 1;
+        } else if (match_tok(parser, TOK_CARET)) {
+            NovaToken kw_tok = parser->previous;
+            if (seen_kwarg) {
+                error_at(parser, &kw_tok, "Duplicate **kwargs parameter");
+                return 0;
+            }
+            consume(parser, TOK_IDENT, "Expected parameter name after '**'");
+            if (parser->had_error) return 0;
+            NovaToken name_tok = parser->previous;
+            if (check(parser, TOK_ASSIGN)) {
+                error_at(parser, &parser->current, "**kwargs parameter cannot have a default value");
+                return 0;
+            }
+            char* copy = dup_token_str(name_tok.start, name_tok.length);
+            if (!copy) {
+                parser->had_error = 1;
+                return 0;
+            }
+            *kwarg_name = copy;
+            *kwarg_len = name_tok.length;
+            seen_kwarg = 1;
+        } else {
+            if (seen_kwarg) {
+                error_at(parser, &parser->current, "Parameter cannot follow **kwargs");
+                return 0;
+            }
+            if (seen_vararg) {
+                error_at(parser, &parser->current, "Positional parameter cannot follow *args");
+                return 0;
+            }
+            consume(parser, TOK_IDENT, "Expected parameter name");
+            if (parser->had_error) return 0;
+            NovaToken param = parser->previous;
+            if (!append_param_to_list(parser, params, param_lens, defaults,
+                                      param_count, param, &seen_default)) {
+                return 0;
+            }
+        }
+
+        if (!match_tok(parser, TOK_COMMA)) {
+            break;
+        }
+        if (check(parser, stop_tok)) {
+            break;
+        }
+    }
+    return 1;
+}
+
 /* --- Expression Parsing (Precedence: lowest -> highest) --- */
 
 static NovaExpr* parse_expr(NovaParser* parser);
@@ -432,26 +516,17 @@ static NovaExpr* parse_lambda_expr(NovaParser* parser) {
         return NULL;
     }
 
-    int seen_default = 0;
-    while (!check(parser, TOK_COLON) && !check(parser, TOK_EOF)) {
-        consume(parser, TOK_IDENT, "Expected parameter name in lambda");
-        if (parser->had_error) {
-            free_expr(expr);
-            return NULL;
-        }
-        NovaToken param = parser->previous;
-        if (!append_param_to_list(parser,
-                                  &expr->as.lambda_expr.params,
-                                  &expr->as.lambda_expr.param_lengths,
-                                  &expr->as.lambda_expr.default_values,
-                                  &expr->as.lambda_expr.param_count,
-                                  param, &seen_default)) {
-            free_expr(expr);
-            return NULL;
-        }
-        if (!match_tok(parser, TOK_COMMA)) {
-            break;
-        }
+    if (!parse_param_list_tail(parser, TOK_COLON,
+                               &expr->as.lambda_expr.params,
+                               &expr->as.lambda_expr.param_lengths,
+                               &expr->as.lambda_expr.default_values,
+                               &expr->as.lambda_expr.param_count,
+                               &expr->as.lambda_expr.vararg_name,
+                               &expr->as.lambda_expr.vararg_len,
+                               &expr->as.lambda_expr.kwarg_name,
+                               &expr->as.lambda_expr.kwarg_len)) {
+        free_expr(expr);
+        return NULL;
     }
 
     consume(parser, TOK_COLON, "Expected ':' after lambda parameters");
@@ -1650,25 +1725,17 @@ static NovaStmt* parse_make_func(NovaParser* parser) {
         nova_free_stmt(stmt);
         return NULL;
     }
-    if (!check(parser, TOK_RPAREN)) {
-        int seen_default = 0;
-        do {
-            consume(parser, TOK_IDENT, "Expected parameter name");
-            if (parser->had_error) {
-                nova_free_stmt(stmt);
-                return NULL;
-            }
-            NovaToken param = parser->previous;
-            if (!append_param_to_list(parser,
-                                      &stmt->as.func_def.params,
-                                      &stmt->as.func_def.param_lengths,
-                                      &stmt->as.func_def.default_values,
-                                      &stmt->as.func_def.param_count,
-                                      param, &seen_default)) {
-                nova_free_stmt(stmt);
-                return NULL;
-            }
-        } while (match_tok(parser, TOK_COMMA));
+    if (!parse_param_list_tail(parser, TOK_RPAREN,
+                               &stmt->as.func_def.params,
+                               &stmt->as.func_def.param_lengths,
+                               &stmt->as.func_def.default_values,
+                               &stmt->as.func_def.param_count,
+                               &stmt->as.func_def.vararg_name,
+                               &stmt->as.func_def.vararg_len,
+                               &stmt->as.func_def.kwarg_name,
+                               &stmt->as.func_def.kwarg_len)) {
+        nova_free_stmt(stmt);
+        return NULL;
     }
     consume(parser, TOK_RPAREN, "Expected ')' after parameters");
     if (parser->had_error) {
@@ -2542,6 +2609,14 @@ static void print_expr(const NovaExpr* expr) {
                     print_expr(expr->as.lambda_expr.default_values[i]);
                 }
             }
+            if (expr->as.lambda_expr.vararg_name) {
+                if (expr->as.lambda_expr.param_count > 0) printf(", ");
+                printf("*%.*s", expr->as.lambda_expr.vararg_len, expr->as.lambda_expr.vararg_name);
+            }
+            if (expr->as.lambda_expr.kwarg_name) {
+                if (expr->as.lambda_expr.param_count > 0 || expr->as.lambda_expr.vararg_name) printf(", ");
+                printf("**%.*s", expr->as.lambda_expr.kwarg_len, expr->as.lambda_expr.kwarg_name);
+            }
             printf(": ");
             print_expr(expr->as.lambda_expr.body_expr);
             break;
@@ -2653,6 +2728,14 @@ static void print_stmt(const NovaStmt* stmt, int indent) {
                     printf("=");
                     print_expr(stmt->as.func_def.default_values[i]);
                 }
+            }
+            if (stmt->as.func_def.vararg_name) {
+                if (stmt->as.func_def.param_count > 0) printf(", ");
+                printf("*%.*s", stmt->as.func_def.vararg_len, stmt->as.func_def.vararg_name);
+            }
+            if (stmt->as.func_def.kwarg_name) {
+                if (stmt->as.func_def.param_count > 0 || stmt->as.func_def.vararg_name) printf(", ");
+                printf("**%.*s", stmt->as.func_def.kwarg_len, stmt->as.func_def.kwarg_name);
             }
             printf("):\n");
             print_stmt(stmt->as.func_def.body, indent + 2);
@@ -2809,6 +2892,8 @@ static void free_expr(NovaExpr* expr) {
             free(expr->as.lambda_expr.params);
             free(expr->as.lambda_expr.param_lengths);
             free(expr->as.lambda_expr.default_values);
+            free((void*)expr->as.lambda_expr.vararg_name);
+            free((void*)expr->as.lambda_expr.kwarg_name);
             free_expr(expr->as.lambda_expr.body_expr);
             break;
         default:
@@ -2935,6 +3020,8 @@ void nova_free_stmt(NovaStmt* stmt) {
             free(stmt->as.func_def.params);
             free(stmt->as.func_def.param_lengths);
             free(stmt->as.func_def.default_values);
+            free((void*)stmt->as.func_def.vararg_name);
+            free((void*)stmt->as.func_def.kwarg_name);
             nova_free_stmt(stmt->as.func_def.body);
             break;
         case STMT_CLASS_DEF:

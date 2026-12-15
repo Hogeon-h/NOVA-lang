@@ -437,3 +437,24 @@ The current focus is improving runtime reliability, strengthening memory managem
 The long-term goal is to provide a readable and flexible scripting language that developers can embed into their own applications and game engines.
 
 **NOVA is open for experimentation, testing, and development contributions.**
+
+작업: 1. 우선순위 높음: 실전 스크립팅 편의성(DX)
+가변 인자(*args, **kwargs): 래퍼 함수, 이벤트 핸들러, 로그/디버그 헬퍼, 엔진 콜백 전달 시 필수에 가깝다. 기본값·키워드 인자 검증 로직이 이미 있으므로 자연스럽게 이어진다.
+
+표준 라이브러리 보강:
+
+컬렉션: any/all과 함께 쓸 flatten, chunk, zip 다중 인자나 set류 연산 등 자주 쓰는 조합을 추가하면 코드가 짧아진다.
+
+문자열: strip(chars), pad_left/pad_right, count·find 시작/끝 위치 인자 등 실무에서 바로 쓰는 유틸이 유용하다.
+
+2. 안정성·호스트 연동 완성도
+파서 에러 복구 개선(parser.c): 문법 오류 한 번에 연쇄 에러나 엉뚱한 dedent 메시지가 뜨는 현상을 줄이면, 스크립트를 고칠 때 훨씬 덜 피곤하다.
+
+에러 타입 구분(try / catch): 현재 메시지가 문자열 중심이라면, 에러 종류나 코드/타입을 구분할 수 있게 하면 엔진 쪽에서 복구 가능 오류와 치명적 오류를 갈라내기 쉬워진다.
+
+Windows(MSVC) 빌드·CI 고정: nova_host.c의 S_ISDIR 처리처럼 크로스플랫폼 대응이 시작됐으니, 실제 Windows 빌드와 make regress의 크로스플랫폼 검증 루틴을 고정해 두면 호스트 확산에 유리하다.
+
+3. 한 단계 더 나아가는 선택지(버전 규모에 따라)
+작은 패치(v0.3.1)로 갈 때: *args / **kwargs 일부 + 파서 에러 복구 개선 + 자주 쓰는 문자열·리스트 헬퍼 몇 가지만 묶어도 릴리스 밀도가 충분하다.
+
+큰 도약(v0.4.0)을 노릴 때: 스크립트 실행량이 늘어나서 트리-워크 평가기 병목이 보이기 시작했다면, 당장 전부 갈아엎기보다 핫패스 최적화 또는 바이트코드 VM 전환 검토를 별도 트랙으로 잡는 편이 낫다.

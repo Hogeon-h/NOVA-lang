@@ -89,6 +89,10 @@ struct NovaExpr {
             int* param_lengths;
             NovaExpr** default_values;
             int param_count;
+            const char* vararg_name;
+            int vararg_len;
+            const char* kwarg_name;
+            int kwarg_len;
             NovaExpr* body_expr;
         } lambda_expr;
         struct {
@@ -229,6 +233,10 @@ struct NovaStmt {
             int* param_lengths;
             NovaExpr** default_values;
             int param_count;
+            const char* vararg_name;
+            int vararg_len;
+            const char* kwarg_name;
+            int kwarg_len;
             NovaStmt* body; /* STMT_BLOCK */
         } func_def;
         struct {
