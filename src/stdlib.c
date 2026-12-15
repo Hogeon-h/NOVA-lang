@@ -7,6 +7,7 @@
 #include "mem.h"
 #include "nova_host.h"
 #include "nstr.h"
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -329,6 +330,194 @@ static NovaValue any_all(NovaEvaluator* eval, int argc, const NovaValue* argv, i
 static NovaValue n_any(NovaEvaluator* e, int c, const NovaValue* a, void* u) { (void)u; return any_all(e, c, a, 0); }
 static NovaValue n_all(NovaEvaluator* e, int c, const NovaValue* a, void* u) { (void)u; return any_all(e, c, a, 1); }
 
+static int list_contains_value(const NovaList* list, NovaValue value) {
+    for (int i = 0; list && i < list->count; i++) {
+        if (nova_values_equal(list->items[i], value)) return 1;
+    }
+    return 0;
+}
+
+static int list_append_unique(NovaList* list, NovaValue value) {
+    return list_contains_value(list, value) || nova_list_append(list, value);
+}
+
+typedef struct {
+    const NovaList* list;
+    int next_index;
+} NovaFlattenFrame;
+
+static NovaValue n_flatten(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    NovaList* root;
+    if (argc != 1 || !list_arg(eval, argv[0], &root, "flatten() requires one list")) {
+        if (argc != 1) return fail(eval, "flatten() takes 1 list");
+        return nova_val_none();
+    }
+
+    NovaList* out = nova_list_new(root->count);
+    NovaFlattenFrame* frames = (NovaFlattenFrame*)malloc(sizeof(NovaFlattenFrame) * 8);
+    if (!out || !frames) {
+        nova_list_release(out);
+        free(frames);
+        return fail(eval, "Out of memory");
+    }
+    int depth = 1;
+    int capacity = 8;
+    frames[0] = (NovaFlattenFrame){root, 0};
+
+    while (depth > 0) {
+        NovaFlattenFrame* frame = &frames[depth - 1];
+        if (frame->next_index >= frame->list->count) {
+            depth--;
+            continue;
+        }
+        NovaValue item = frame->list->items[frame->next_index++];
+        if (item.kind == VAL_LIST && item.as.list_val) {
+            int cyclic = 0;
+            for (int i = 0; i < depth; i++) {
+                if (frames[i].list == item.as.list_val) {
+                    cyclic = 1;
+                    break;
+                }
+            }
+            if (cyclic) {
+                free(frames);
+                nova_list_release(out);
+                return fail(eval, "flatten() cannot process a cyclic list");
+            }
+            if (depth == capacity) {
+                if (capacity > INT_MAX / 2) {
+                    free(frames);
+                    nova_list_release(out);
+                    return fail(eval, "flatten() nesting is too deep");
+                }
+                int next_capacity = capacity * 2;
+                NovaFlattenFrame* next = (NovaFlattenFrame*)realloc(
+                    frames, sizeof(NovaFlattenFrame) * (size_t)next_capacity);
+                if (!next) {
+                    free(frames);
+                    nova_list_release(out);
+                    return fail(eval, "Out of memory");
+                }
+                frames = next;
+                capacity = next_capacity;
+            }
+            frames[depth++] = (NovaFlattenFrame){item.as.list_val, 0};
+        } else if (!nova_list_append(out, item)) {
+            free(frames);
+            nova_list_release(out);
+            return fail(eval, "Out of memory");
+        }
+    }
+
+    free(frames);
+    return nova_val_list_take(out);
+}
+
+static NovaValue n_chunk(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    NovaList* src;
+    double raw_size;
+    if (argc != 2) return fail(eval, "chunk(list, size) takes 2 arguments");
+    if (!list_arg(eval, argv[0], &src, "chunk() requires a list") ||
+        !num_arg(eval, argv, 1, &raw_size, "chunk() size must be a positive integer")) {
+        return nova_val_none();
+    }
+    if (!isfinite(raw_size) || raw_size < 1 || raw_size > INT_MAX ||
+        trunc(raw_size) != raw_size) {
+        return fail(eval, "chunk() size must be a positive integer");
+    }
+    int size = (int)raw_size;
+    int chunk_count = src->count / size + (src->count % size != 0);
+    NovaList* out = nova_list_new(chunk_count > 0 ? chunk_count : 1);
+    if (!out) return fail(eval, "Out of memory");
+
+    for (int start = 0; start < src->count; start += size) {
+        int length = src->count - start < size ? src->count - start : size;
+        NovaList* part = nova_list_new(length);
+        if (!part) {
+            nova_list_release(out);
+            return fail(eval, "Out of memory");
+        }
+        for (int i = 0; i < length; i++) {
+            if (!nova_list_append(part, src->items[start + i])) {
+                nova_list_release(part);
+                nova_list_release(out);
+                return fail(eval, "Out of memory");
+            }
+        }
+        NovaValue part_value = nova_val_list_take(part);
+        if (!nova_list_append(out, part_value)) {
+            nova_free_value(&part_value);
+            nova_list_release(out);
+            return fail(eval, "Out of memory");
+        }
+        nova_free_value(&part_value);
+    }
+
+    return nova_val_list_take(out);
+}
+
+static NovaValue n_set_operation(NovaEvaluator* eval, int argc, const NovaValue* argv,
+                                 int operation) {
+    if (argc < 1) return fail(eval, "set operations require at least one list");
+    NovaList** inputs = (NovaList**)calloc((size_t)argc, sizeof(NovaList*));
+    if (!inputs) return fail(eval, "Out of memory");
+    for (int i = 0; i < argc; i++) {
+        if (!list_arg(eval, argv[i], &inputs[i], "set operations require lists")) {
+            free(inputs);
+            return nova_val_none();
+        }
+    }
+
+    NovaList* out = nova_list_new(inputs[0]->count);
+    if (!out) {
+        free(inputs);
+        return fail(eval, "Out of memory");
+    }
+    if (operation == 0) {
+        for (int i = 0; i < argc; i++) {
+            for (int j = 0; j < inputs[i]->count; j++) {
+                if (!list_append_unique(out, inputs[i]->items[j])) {
+                    free(inputs);
+                    nova_list_release(out);
+                    return fail(eval, "Out of memory");
+                }
+            }
+        }
+    } else {
+        for (int i = 0; i < inputs[0]->count; i++) {
+            NovaValue value = inputs[0]->items[i];
+            int keep = 1;
+            for (int j = 1; j < argc; j++) {
+                int found = list_contains_value(inputs[j], value);
+                if ((operation == 1 && !found) || (operation == 2 && found)) {
+                    keep = 0;
+                    break;
+                }
+            }
+            if (keep && !list_append_unique(out, value)) {
+                free(inputs);
+                nova_list_release(out);
+                return fail(eval, "Out of memory");
+            }
+        }
+    }
+
+    free(inputs);
+    return nova_val_list_take(out);
+}
+
+static NovaValue n_set_union(NovaEvaluator* e, int c, const NovaValue* a, void* u) {
+    (void)u; return n_set_operation(e, c, a, 0);
+}
+static NovaValue n_set_intersection(NovaEvaluator* e, int c, const NovaValue* a, void* u) {
+    (void)u; return n_set_operation(e, c, a, 1);
+}
+static NovaValue n_set_difference(NovaEvaluator* e, int c, const NovaValue* a, void* u) {
+    (void)u; return n_set_operation(e, c, a, 2);
+}
+
 static NovaValue make_pair(NovaValue a, NovaValue b) {
     NovaList* p = nova_list_new(2);
     if (!p) return nova_val_none();
@@ -337,25 +526,54 @@ static NovaValue make_pair(NovaValue a, NovaValue b) {
     return nova_val_list_take(p);
 }
 
-/* zip(a, b): [[a0, b0], [a1, b1], ...] (짧은 쪽에 맞춤) */
+/* zip(a, b, ...): row lists up to the shortest input */
 static NovaValue n_zip(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
     (void)u;
-    NovaList *a, *b;
-    if (argc != 2) return fail(eval, "zip(a, b) takes 2 lists");
-    if (!list_arg(eval, argv[0], &a, "zip() requires lists") || !list_arg(eval, argv[1], &b, "zip() requires lists"))
-        return nova_val_none();
-    int n = a->count < b->count ? a->count : b->count;
-    NovaList* out = nova_list_new(n > 0 ? n : 1);
-    if (!out) return fail(eval, "Out of memory");
-    for (int i = 0; i < n; i++) {
-        NovaValue p = make_pair(a->items[i], b->items[i]);
-        nova_list_append(out, p);
-        nova_free_value(&p);
+    if (argc < 2) return fail(eval, "zip() takes at least 2 lists");
+    NovaList** inputs = (NovaList**)calloc((size_t)argc, sizeof(NovaList*));
+    if (!inputs) return fail(eval, "Out of memory");
+    int n = INT_MAX;
+    for (int i = 0; i < argc; i++) {
+        if (!list_arg(eval, argv[i], &inputs[i], "zip() requires lists")) {
+            free(inputs);
+            return nova_val_none();
+        }
+        if (inputs[i]->count < n) n = inputs[i]->count;
     }
+    NovaList* out = nova_list_new(n > 0 ? n : 1);
+    if (!out) {
+        free(inputs);
+        return fail(eval, "Out of memory");
+    }
+    for (int i = 0; i < n; i++) {
+        NovaList* row = nova_list_new(argc);
+        if (!row) {
+            free(inputs);
+            nova_list_release(out);
+            return fail(eval, "Out of memory");
+        }
+        for (int j = 0; j < argc; j++) {
+            if (!nova_list_append(row, inputs[j]->items[i])) {
+                nova_list_release(row);
+                free(inputs);
+                nova_list_release(out);
+                return fail(eval, "Out of memory");
+            }
+        }
+        NovaValue row_value = nova_val_list_take(row);
+        if (!nova_list_append(out, row_value)) {
+            nova_free_value(&row_value);
+            free(inputs);
+            nova_list_release(out);
+            return fail(eval, "Out of memory");
+        }
+        nova_free_value(&row_value);
+    }
+    free(inputs);
     return nova_val_list_take(out);
 }
 
-/* enumerate(list[, 시작]): [[0, x0], [1, x1], ...] */
+/* enumerate(list[, start]): [[index, item], ...] */
 static NovaValue n_enumerate(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
     (void)u;
     NovaList* l;
@@ -400,6 +618,22 @@ static NovaValue n_isinstance(NovaEvaluator* eval, int argc, const NovaValue* ar
     return nova_val_bool(0);
 }
 
+static NovaValue n_error_type(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)argv;
+    (void)u;
+    if (argc != 0) return fail(eval, "error_type() takes no arguments");
+    if (!eval->last_error_type) return nova_val_none();
+    return nova_val_string_n(eval->last_error_type, (int)strlen(eval->last_error_type));
+}
+
+static NovaValue n_error_code(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)argv;
+    (void)u;
+    if (argc != 0) return fail(eval, "error_code() takes no arguments");
+    if (!eval->last_error_type) return nova_val_none();
+    return nova_val_number((double)eval->last_error_code);
+}
+
 /* ---------------- 등록 ---------------- */
 
 void nova_host_set_seed(NovaEvaluator* eval, unsigned long long seed) {
@@ -421,8 +655,12 @@ void nova_stdlib_register(NovaEvaluator* eval) {
         {"deg", n_deg}, {"rad", n_rad},
         {"random", n_random}, {"uniform", n_uniform}, {"randint", n_randint}, {"choice", n_choice},
         {"shuffled", n_shuffled}, {"seed", n_seed},
-        {"map", n_map}, {"filter", n_filter}, {"any", n_any}, {"all", n_all}, {"zip", n_zip},
+        {"map", n_map}, {"filter", n_filter}, {"any", n_any}, {"all", n_all},
+        {"flatten", n_flatten}, {"chunk", n_chunk}, {"zip", n_zip},
+        {"set_union", n_set_union}, {"set_intersection", n_set_intersection},
+        {"set_difference", n_set_difference},
         {"enumerate", n_enumerate}, {"format", n_format}, {"isinstance", n_isinstance},
+        {"error_type", n_error_type}, {"error_code", n_error_code},
     };
     for (size_t i = 0; i < sizeof fns / sizeof fns[0]; i++) nova_host_register_fn(eval, fns[i].name, fns[i].fn);
     nova_host_set_number(eval, "pi", M_PI);

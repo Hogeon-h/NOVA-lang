@@ -109,6 +109,8 @@ struct NovaEvaluator {
     int had_error;
     int caught_error;
     char* last_error_msg;
+    char* last_error_type;
+    int last_error_code;
     int try_depth;  /* 지금 try 블록 안인지 (오류를 stderr 에 찍을지) */
     int call_depth; /* 함수 호출 깊이 (너무 깊은 재귀를 막는다) */
     const char* stack_base; /* 가장 바깥 호출 때의 C 스택 위치 (실제 스택 사용량 계산용) */
@@ -128,6 +130,8 @@ NovaValue nova_eval_program(NovaEvaluator* eval, const NovaProgram* program);
 NovaValue nova_call_value(NovaEvaluator* eval, NovaValue callee, int argc, const NovaValue* argv, int line);
 /* 네이티브 함수에서 NOVA 오류를 낸다 (try 로 잡을 수 있음) */
 void nova_raise(NovaEvaluator* eval, const char* msg);
+/* Raise a catchable error with host-defined classification metadata. */
+void nova_raise_typed(NovaEvaluator* eval, const char* type, int code, const char* msg);
 /* 표준 라이브러리 (stdlib.c): nova_evaluator_init 이 부른다 */
 void nova_stdlib_register(NovaEvaluator* eval);
 NovaValue nova_call_value_kw(NovaEvaluator* eval, NovaValue callee,

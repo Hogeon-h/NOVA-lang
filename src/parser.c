@@ -55,6 +55,8 @@ static const char* assign_op_str(NovaTokenType op) {
 
 static void error_at(NovaParser* parser, NovaToken* token, const char* message) {
     parser->had_error = 1;
+    if (parser->panic_mode) return;
+    parser->panic_mode = 1;
     fprintf(stderr, "[line %d] Parse error", token->line);
     if (token->type == TOK_EOF) {
         fprintf(stderr, " at end");
@@ -123,7 +125,8 @@ static void synchronize_stmt(NovaParser* parser) {
             advance_tok(parser);
             return;
         }
-        if (advanced && is_stmt_boundary_keyword(parser, parser->current.type)) {
+        if ((advanced || parser->current.line > parser->previous.line) &&
+            is_stmt_boundary_keyword(parser, parser->current.type)) {
             return;
         }
         advance_tok(parser);
@@ -274,7 +277,8 @@ static void block_add_stmt(NovaParser* parser, NovaStmt* block, NovaStmt* item) 
 }
 
 static void call_add_arg(NovaParser* parser, NovaExpr* call_expr, NovaExpr* arg,
-                         const char* arg_name, int arg_name_len) {
+                         const char* arg_name, int arg_name_len,
+                         NovaArgExpansion expansion) {
     if (!call_expr || call_expr->kind != EXPR_CALL) {
         free_expr(arg);
         free((void*)arg_name);
@@ -299,10 +303,13 @@ static void call_add_arg(NovaParser* parser, NovaExpr* call_expr, NovaExpr* arg,
             call_expr->as.call.arg_names, sizeof(const char*) * (size_t)next_cap);
         int* next_lens = (int*)realloc(
             call_expr->as.call.arg_name_lengths, sizeof(int) * (size_t)next_cap);
-        if (!next_args || !next_names || !next_lens) {
+        unsigned char* next_expansions = (unsigned char*)realloc(
+            call_expr->as.call.arg_expansions, sizeof(unsigned char) * (size_t)next_cap);
+        if (!next_args || !next_names || !next_lens || !next_expansions) {
             if (next_args) call_expr->as.call.args = next_args;
             if (next_names) call_expr->as.call.arg_names = next_names;
             if (next_lens) call_expr->as.call.arg_name_lengths = next_lens;
+            if (next_expansions) call_expr->as.call.arg_expansions = next_expansions;
             if (parser) parser->had_error = 1;
             free_expr(arg);
             free((void*)arg_name);
@@ -311,12 +318,14 @@ static void call_add_arg(NovaParser* parser, NovaExpr* call_expr, NovaExpr* arg,
         call_expr->as.call.args = next_args;
         call_expr->as.call.arg_names = next_names;
         call_expr->as.call.arg_name_lengths = next_lens;
+        call_expr->as.call.arg_expansions = next_expansions;
         call_expr->as.call.arg_capacity = next_cap;
     }
     int idx = call_expr->as.call.arg_count;
     call_expr->as.call.args[idx] = arg;
     call_expr->as.call.arg_names[idx] = arg_name;
     call_expr->as.call.arg_name_lengths[idx] = arg_name ? arg_name_len : 0;
+    call_expr->as.call.arg_expansions[idx] = (unsigned char)expansion;
     call_expr->as.call.arg_count++;
 }
 
@@ -433,7 +442,7 @@ static int parse_param_list_tail(NovaParser* parser, NovaTokenType stop_tok,
             *vararg_name = copy;
             *vararg_len = name_tok.length;
             seen_vararg = 1;
-        } else if (match_tok(parser, TOK_CARET)) {
+        } else if (match_tok(parser, TOK_DSTAR) || match_tok(parser, TOK_CARET)) {
             NovaToken kw_tok = parser->previous;
             if (seen_kwarg) {
                 error_at(parser, &kw_tok, "Duplicate **kwargs parameter");
@@ -952,6 +961,13 @@ static NovaExpr* parse_call(NovaParser* parser) {
             if (!check(parser, TOK_RPAREN)) {
                 int seen_kw = 0;
                 do {
+                    NovaArgExpansion expansion = NOVA_ARG_NORMAL;
+                    if (match_tok(parser, TOK_DSTAR)) {
+                        expansion = NOVA_ARG_SPREAD_KEYWORD;
+                        seen_kw = 1;
+                    } else if (match_tok(parser, TOK_STAR)) {
+                        expansion = NOVA_ARG_SPREAD_POSITIONAL;
+                    }
                     NovaExpr* arg = parse_expr(parser);
                     if (!arg || parser->had_error) {
                         free_expr(arg);
@@ -959,7 +975,8 @@ static NovaExpr* parse_call(NovaParser* parser) {
                         return NULL;
                     }
 
-                    if (arg->kind == EXPR_VAR && match_tok(parser, TOK_ASSIGN)) {
+                    if (expansion == NOVA_ARG_NORMAL &&
+                        arg->kind == EXPR_VAR && match_tok(parser, TOK_ASSIGN)) {
                         const char* kw_name = arg->as.ident.start;
                         int kw_len = arg->as.ident.length;
                         arg->as.ident.start = NULL;
@@ -974,20 +991,21 @@ static NovaExpr* parse_call(NovaParser* parser) {
                             return NULL;
                         }
                         seen_kw = 1;
-                        call_add_arg(parser, call, val_expr, kw_name, kw_len);
+                        call_add_arg(parser, call, val_expr, kw_name, kw_len,
+                                     NOVA_ARG_NORMAL);
                         if (parser->had_error) {
                             free_expr(call);
                             return NULL;
                         }
                     } else {
-                        if (seen_kw) {
+                        if (seen_kw && expansion == NOVA_ARG_NORMAL) {
                             error_at(parser, &parser->previous,
                                      "Positional argument cannot follow keyword argument");
                             free_expr(arg);
                             free_expr(call);
                             return NULL;
                         }
-                        call_add_arg(parser, call, arg, NULL, 0);
+                        call_add_arg(parser, call, arg, NULL, 0, expansion);
                         if (parser->had_error) {
                             free_expr(call);
                             return NULL;
@@ -2481,13 +2499,20 @@ NovaProgram nova_parse_program(NovaParser* parser) {
         }
         NovaStmt* stmt = parse_statement(parser);
         if (parser->had_error) {
+            parser->had_error_total = 1;
             nova_free_stmt(stmt);
-            synchronize_stmt(parser);
+            if (parser->previous.type != TOK_DEDENT) {
+                synchronize_stmt(parser);
+            }
+            if (check(parser, TOK_DEDENT)) advance_tok(parser);
+            parser->had_error = 0;
+            parser->panic_mode = 0;
             continue;
         }
         program_add_stmt(parser, &program, stmt);
     }
 
+    parser->had_error = parser->had_error || parser->had_error_total;
     return program;
 }
 
@@ -2516,6 +2541,9 @@ static void print_expr(const NovaExpr* expr) {
             break;
         case EXPR_LITERAL_NONE:
             printf("None");
+            break;
+        case EXPR_RUNTIME_VALUE:
+            printf("<runtime-value>");
             break;
         case EXPR_VAR:
             printf("%.*s", expr->as.ident.length, expr->as.ident.start);
@@ -2585,6 +2613,13 @@ static void print_expr(const NovaExpr* expr) {
                 if (expr->as.call.arg_names && expr->as.call.arg_names[i]) {
                     printf("%.*s=", expr->as.call.arg_name_lengths[i],
                            expr->as.call.arg_names[i]);
+                }
+                if (expr->as.call.arg_expansions &&
+                    expr->as.call.arg_expansions[i] == NOVA_ARG_SPREAD_POSITIONAL) {
+                    printf("*");
+                } else if (expr->as.call.arg_expansions &&
+                           expr->as.call.arg_expansions[i] == NOVA_ARG_SPREAD_KEYWORD) {
+                    printf("**");
                 }
                 print_expr(expr->as.call.args[i]);
             }
@@ -2823,6 +2858,8 @@ static void free_expr(NovaExpr* expr) {
             free(expr->as.listcomp.vars);
             free(expr->as.listcomp.var_lens);
             break;
+        case EXPR_RUNTIME_VALUE:
+            break;
         case EXPR_LIST:
         case EXPR_DICT:
             for (int i = 0; i < expr->as.list_literal.count; i++) {
@@ -2871,9 +2908,11 @@ static void free_expr(NovaExpr* expr) {
             free(expr->as.call.args);
             free((void*)expr->as.call.arg_names);
             free(expr->as.call.arg_name_lengths);
+            free(expr->as.call.arg_expansions);
             expr->as.call.args = NULL;
             expr->as.call.arg_names = NULL;
             expr->as.call.arg_name_lengths = NULL;
+            expr->as.call.arg_expansions = NULL;
             expr->as.call.arg_count = 0;
             expr->as.call.arg_capacity = 0;
             break;

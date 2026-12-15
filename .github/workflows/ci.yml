@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - run: make test
+      - run: make regress
+
+  windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Build with MSVC
+        shell: pwsh
+        run: |
+          $sources = Get-ChildItem src -Filter *.c | ForEach-Object { $_.FullName }
+          cl /nologo /std:c11 /W4 /I src $sources /Fe:nova.exe
+      - name: Run regression suite
+        run: python tests/regress.py .\nova.exe

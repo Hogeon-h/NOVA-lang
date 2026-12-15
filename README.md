@@ -4,9 +4,9 @@
 
 Built with **C**, NOVA aims to combine simple syntax with a portable runtime and flexible host-engine interoperability.
 
-> **Current Version:** v0.3.0 (Pre-release)
+> **Current Version:** v0.4.0 (Pre-release)
 
-> **Development Status:** NOVA currently supports dynamic typing, functions, closures, lambdas, classes with inheritance, `try`/`catch`/`throw`, `match`, keyword arguments, global declarations, constants and enums, modules (`import`), lists, dicts, UTF-8 strings with f-strings and slices, a standard library (math, seeded random, functional helpers), and C host integration. Its runtime includes reference-counted memory management, Copy-on-Write (CoW) lists and dicts, and host safety limits for recursion and infinite loops. Development is ongoing, with a focus on runtime stability, memory safety, and language improvements.
+> **Development Status:** NOVA currently supports dynamic typing, functions (including `*args` / `**kwargs`), closures, lambdas, classes with inheritance, `try`/`catch`/`throw`, `match`, keyword arguments, global declarations, constants and enums, modules (`import`), lists, dicts, UTF-8 strings with f-strings and slices, collection and string utilities, and C host integration. Its runtime includes reference-counted memory management, Copy-on-Write (CoW) lists and dicts, and host safety limits for recursion and infinite loops. Development is ongoing, with a focus on runtime stability, memory safety, and language improvements.
 
 ---
 
@@ -20,7 +20,7 @@ Built with **C**, NOVA aims to combine simple syntax with a portable runtime and
 
 ---
 
-## Language Features (v0.3.0)
+## Language Features (v0.4.0)
 
 ### 1. Syntax and Variables
 
@@ -115,7 +115,7 @@ print(setup.grip, "wing" in setup, setup.get("rake", 0))
 
 **String Utilities**
 
-`upper()`, `lower()`, `trim()`, `split()`, `replace()`, `join()`, `starts_with()`, `ends_with()`, `repeat()`, `reverse()`, `count()`, `find()`, `slice()`, `len()`
+`upper()`, `lower()`, `trim()`, `strip(chars)`, `pad_left()`, `pad_right()`, `split()`, `replace()`, `join()`, `starts_with()`, `ends_with()`, `repeat()`, `reverse()`, `count()`, `find()`, `slice()`, `len()`. String `count` and `find` accept optional start/end character positions.
 
 **Type Conversion and Mathematics**
 
@@ -126,7 +126,7 @@ Numbers print in the shortest exact form (`1234.5678`, `0.30000000000000004`).
 **Sorting and Functional Helpers**
 
 - `sorted(xs, key=..., reverse=True)`, `sort(xs, key=..., reverse=True)`, `min/max(xs, key=...)`, `min(a, b, c)`, `max(a, b, c)`
-- `map(f, xs)`, `filter(f, xs)`, `any(xs)`, `all(xs)`, `zip(a, b)`, `enumerate(xs[, start])`
+- `map(f, xs)`, `filter(f, xs)`, `any(xs)`, `all(xs)`, `flatten(xs)`, `chunk(xs, size)`, multi-input `zip(...)`, `set_union(...)`, `set_intersection(...)`, `set_difference(...)`, `enumerate(xs[, start])`
 - List comprehensions: `[c.name for c in cars if c.pit_stops == 0]`
 
 **Random** (deterministic per evaluator, so replays and multiplayer match)
@@ -155,6 +155,7 @@ Functions are declared using `make` instead of Python's `def`.
 Supported features include:
 
 - Function declarations and calls
+- Variadic positional (`*args`) and keyword (`**kwargs`) parameters, plus `*iterable` / `**dict` call expansion
 - Multiple parameters
 - Default parameter values
 - Keyword arguments
@@ -257,6 +258,7 @@ catch err:
 - `catch` may omit the variable name
 - The variable holds the error message as a string
 - Errors raised inside `try` are not printed to stderr
+- `error_type()` and `error_code()` expose the last caught error classification without changing the message-string behavior
 
 Keyword argument handling includes validation for duplicate arguments, unknown keywords, missing required arguments, and positional arguments supplied after keyword arguments.
 
@@ -294,6 +296,8 @@ Current integration capabilities include:
 
 Each host call (`nova_host_eval_string`, `nova_host_eval_file`, `nova_host_call_func`) starts with a clean error state, so a script error in one frame does not block later calls. The last error message stays available in `eval->last_error_msg`.
 
+Native functions can raise classified errors with `nova_raise_typed(eval, "NetworkError", code, message)`. The host can inspect `eval->last_error_type` and `eval->last_error_code`; scripts can query the last error with `error_type()` and `error_code()`.
+
 Other host settings: `nova_host_set_seed(&eval, seed)` for `random()`, `nova_host_set_import_dir(&eval, dir)` to allow `import`.
 
 Call `nova_host_set_step_limit(&eval, n)` to cap how many statements one host call may run (`0` = unlimited, the default). A script that loops forever then stops with `Step limit exceeded (possible infinite loop)`, which `try`/`catch` cannot swallow, so a bad script cannot freeze the host. The CLI accepts the same limit: `nova --max-steps 1000000 script.nova`.
@@ -306,33 +310,31 @@ This architecture provides the foundation for embedding NOVA into game engines a
 
 ## Development Roadmap
 
-The following features are under consideration or planned for future development.
-
-### Functions and Expressions
-
-- Variadic arguments (`*args`)
-- Keyword variadic arguments (`**kwargs`)
-
-### Standard Library
-
-- Additional collection utilities
-- Expanded string manipulation functions
-- More general-purpose built-in utilities
-
-### Error Handling
-
-- Error type definitions
-
-### Tooling
-
-- Cleaner parse error recovery (fewer follow-up errors after the first one)
-- Verified Windows (MSVC) builds
-
-Language design decisions may change as development progresses.
+- Define concrete requirements for any additional general-purpose standard-library helpers before adding new APIs.
+- Keep bytecode VM conversion and hot-path optimization as a separate investigation until profiling identifies an evaluator bottleneck.
 
 ---
 
 ## Changelog
+
+### v0.4.0 (Pre-release)
+
+**New**
+
+- Added named `*args` / `**kwargs` parameters and `*iterable` / `**dict` call expansion
+- Added `flatten`, `chunk`, multi-input `zip`, and ordered list-based `set_union`, `set_intersection`, and `set_difference`
+- Added `strip(chars)`, `pad_left`, `pad_right`, and start/end character bounds for string `count` / `find`
+- Added catchable error classifications: `error_type()`, `error_code()`, and the C host API `nova_raise_typed()`
+
+**Reliability and tooling**
+
+- Improved parser recovery to reduce cascading diagnostics and misleading dedent errors
+- Added GitHub Actions coverage for Linux sanitizers and a Windows MSVC build/regression run
+- Expanded the regression suite to 146 cases; local GCC/Clang builds, ASan/UBSan/LSan, and a focused Valgrind leak check pass
+
+**Compatibility note**
+
+- `NovaEvaluator` gained error-classification fields. Rebuild C hosts and update bindings that mirror its struct layout.
 
 ### v0.3.0
 
@@ -423,7 +425,7 @@ Build and test:
 make            # ./nova
 make asan       # ./nova_asan (ASan/UBSan/LSan)
 make test       # sanitizer checks
-make regress    # 130 regression cases
+make regress    # regression suite
 ```
 
 ---
@@ -437,24 +439,3 @@ The current focus is improving runtime reliability, strengthening memory managem
 The long-term goal is to provide a readable and flexible scripting language that developers can embed into their own applications and game engines.
 
 **NOVA is open for experimentation, testing, and development contributions.**
-
-작업: 1. 우선순위 높음: 실전 스크립팅 편의성(DX)
-가변 인자(*args, **kwargs): 래퍼 함수, 이벤트 핸들러, 로그/디버그 헬퍼, 엔진 콜백 전달 시 필수에 가깝다. 기본값·키워드 인자 검증 로직이 이미 있으므로 자연스럽게 이어진다.
-
-표준 라이브러리 보강:
-
-컬렉션: any/all과 함께 쓸 flatten, chunk, zip 다중 인자나 set류 연산 등 자주 쓰는 조합을 추가하면 코드가 짧아진다.
-
-문자열: strip(chars), pad_left/pad_right, count·find 시작/끝 위치 인자 등 실무에서 바로 쓰는 유틸이 유용하다.
-
-2. 안정성·호스트 연동 완성도
-파서 에러 복구 개선(parser.c): 문법 오류 한 번에 연쇄 에러나 엉뚱한 dedent 메시지가 뜨는 현상을 줄이면, 스크립트를 고칠 때 훨씬 덜 피곤하다.
-
-에러 타입 구분(try / catch): 현재 메시지가 문자열 중심이라면, 에러 종류나 코드/타입을 구분할 수 있게 하면 엔진 쪽에서 복구 가능 오류와 치명적 오류를 갈라내기 쉬워진다.
-
-Windows(MSVC) 빌드·CI 고정: nova_host.c의 S_ISDIR 처리처럼 크로스플랫폼 대응이 시작됐으니, 실제 Windows 빌드와 make regress의 크로스플랫폼 검증 루틴을 고정해 두면 호스트 확산에 유리하다.
-
-3. 한 단계 더 나아가는 선택지(버전 규모에 따라)
-작은 패치(v0.3.1)로 갈 때: *args / **kwargs 일부 + 파서 에러 복구 개선 + 자주 쓰는 문자열·리스트 헬퍼 몇 가지만 묶어도 릴리스 밀도가 충분하다.
-
-큰 도약(v0.4.0)을 노릴 때: 스크립트 실행량이 늘어나서 트리-워크 평가기 병목이 보이기 시작했다면, 당장 전부 갈아엎기보다 핫패스 최적화 또는 바이트코드 VM 전환 검토를 별도 트랙으로 잡는 편이 낫다.

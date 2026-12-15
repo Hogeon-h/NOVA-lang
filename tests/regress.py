@@ -1,13 +1,13 @@
-"""NOVA 회귀 테스트: python3 tests/regress.py ./nova_asan  (make regress)
-각 항목: 이름, 코드, 기대 출력 (None 이면 출력은 안 봄), 기대 오류 문자열"""
-import subprocess, sys, os, tempfile
+"""NOVA regression tests: python3 tests/regress.py ./nova_asan (make regress)."""
+import atexit, os, shutil, subprocess, sys, tempfile
 BIN = sys.argv[1] if len(sys.argv) > 1 else './nova_asan'
 TMP = tempfile.mkdtemp(prefix='nova_regress_')
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)
 # import 테스트용 파일
 open(os.path.join(TMP, 'helper_mod.nova'), 'w').write('make twice(x):\n    return x * 2\nconst MOD_LIMIT = 7\n')
 T = []
-def t(name, code, expect, err=None, args=()):
-    T.append((name, code, expect, err, args))
+def t(name, code, expect, err=None, args=(), err_count=None):
+    T.append((name, code, expect, err, args, err_count))
 
 t("arith", 'print(1 + 2 * 3, 7 // 2, 7 % 3, 2 ^ 10, 7 / 2)', "7 3 1 1024 3.5")
 t("compound", 'x = 10\nx += 5\nx -= 3\nx *= 2\nx /= 4\nprint(x)\ny = 17\ny //= 5\nprint(y)\nz = 17\nz %= 5\nprint(z)', "6\n3\n2")
@@ -52,18 +52,29 @@ t("try_no_err", 'try:\n    print("fine")\ncatch e:\n    print("no")', "fine")
 t("div_zero", 'print(1 / 0)', None, "error")
 t("undef", 'print(nope)', None, "Undefined")
 t("parse_err", 'x = (1 + \nprint(2)', None, "Parse error")
+t("parse_error_recovery", 'if True:\n    x = )\nprint(1 + )\nmake valid():\n    return 7\nprint(valid())\ny = )', None, "Parse error", err_count=3)
 t("deep_recursion", 'make r(n):\n    if n == 0:\n        return 0\n    return 1 + r(n - 1)\nprint(r(5000))', None, None)
 t("string_index", 's = "abc"\nprint(s[1], s[-1])', "b c")
 t("round_abs", 'print(round(2.567, 2), abs(-3), floor(2.7), ceil(2.1))', "2.57 3 2 3")
 t("unique_count", 'print(unique([1,1,2]), count([1,1,2], 1))', "[1, 2] 2")
 t("str_repeat_find", 'print(repeat("ab", 3), find("hello", "l"), starts_with("abc", "a"), ends_with("abc", "c"))', "ababab 2 True True")
+t("string_slice_search", 's = "한글한글"\nprint(find(s, "한", 1, 3), find(s, "없음", 0, 2))\nprint(count("aaaa", "aa"), count("aaaa", "aa", 1, 4), count(s, "한", -2))', "2 -1\n2 1 1")
+t("string_strip_pad", 'print(strip("---한글---", "-"), "  x y  ".strip(" xy"))\nprint(pad_left("🙂", 3, "한"), pad_right("가", 3, "x"))\nprint("ab".pad_left(4, "0"), "z".pad_right(3))', "한글 \n한한🙂 가xx\n00ab z")
+t("string_bad_search_bounds", 'try:\n    find("abc", "a", 1.5)\ncatch e:\n    print(e)', "String search bounds must be finite integers")
+t("string_bad_padding", 'try:\n    pad_left("x", 3, "ab")\ncatch e:\n    print(e)', "Padding fill must be one character")
 t("print_multi", 'print("a", 1, [1, "b"], True)', 'a 1 [1, "b"] True')
 t("empty_func", 'make f():\n    pass\nprint(f())', "None")
 t("comment_blank", '# c\n\nx = 1  # trailing\n\nprint(x)', "1")
 t("crlf", 'x = 1\r\nif x == 1:\r\n    print("ok")\r\n', "ok")
 t("while_in_func_return", 'make f():\n    i = 0\n    while True:\n        i += 1\n        if i == 4:\n            return i\nprint(f())', "4")
 t("lambda_in_list", 'fs = [lambda x: x + 1, lambda x: x * 2]\nprint(fs[0](3), fs[1](3))', "4 6")
-t("kwargs_star", 'make f(*a):\n    return len(a)\nprint(f(1, 2, 3))', None, None)
+t("varargs_named", 'make f(first, *rest):\n    print(first, rest)\nprint(f(1, 2, 3))\nprint((lambda *xs: len(xs))(4, 5))', "1 [2, 3]\nNone\n2")
+t("kwargs_named", 'make f(a, **opts):\n    print(a, opts)\nprint(f(1, x=2, y=3))\nprint(f(4, **{"z": 5}))', '1 {"x": 2, "y": 3}\nNone\n4 {"z": 5}\nNone')
+t("variadic_only", 'make capture(*items, **options):\n    return [items, options]\nprint(capture(1, 2, mode="fast"))', '[[1, 2], {"mode": "fast"}]')
+t("variadic_forward", 'make target(a, b=2):\n    return [a, b]\nmake forward(fn, *args, **kwargs):\n    return fn(*args, **kwargs)\nprint(forward(target, 10, b=20))', "[10, 20]")
+t("unpack_all_call_kinds", 'make f(a, b, c):\n    return [a, b, c]\nxs = [1, 2]\nprint(f(*xs, **{"c": 3}))\nprint(*["x", "y"])', '[1, 2, 3]\nx y')
+t("kwargs_duplicate", 'make f(a, **opts):\n    return a\ntry:\n    f(1, a=2)\ncatch e:\n    print(e)', "Multiple values for argument 'a'")
+t("kwargs_non_string_key", 'make f(**opts):\n    return opts\ntry:\n    f(**{1: "x"})\ncatch e:\n    print(e)', "Keyword argument names must be strings")
 
 t("cow_nested_alias", 'm = [[1, 2], [3]]\nb = m\nm[0][0] = 7\npush(m[1], 4)\nprint(m, b)', "[[7, 2], [3, 4]] [[1, 2], [3]]")
 t("cow_prop_index", 'class P:\n    make init(self):\n        self.v = [1, 2]\np = P()\np.v[0] += 10\nsort(p.v)\nprint(p.v)', "[2, 11]")
@@ -110,6 +121,8 @@ t("string_compare", 'print("a" < "b", "b" <= "a", [1, 2] < [1, 3], "a" < "b" < "
 t("math_funcs", 'print(sqrt(16), round(sin(pi / 2), 3), clamp(5, 0, 3), lerp(0, 10, 0.25), atan2(1, 1) * 4 == pi, hypot(3, 4), sign(-2), round(deg(pi)), log(8, 2))', "4 1 3 2.5 True 5 -1 180 3")
 t("random_seeded", 'seed(42)\na = [randint(1, 6), random(), uniform(1, 2)]\nseed(42)\nb = [randint(1, 6), random(), uniform(1, 2)]\nprint(a == b, choice(["x"]), sorted(shuffled([3, 1, 2])))', "True x [1, 2, 3]")
 t("map_filter_zip", 'print(map(lambda x: x * 2, [1, 2]), filter(lambda x: x > 1, [1, 2, 3]), any([0, 1]), all([1, 0]), zip([1, 2], ["a", "b"]), enumerate(["a"], 1))', '[2, 4] [2, 3] True False [[1, "a"], [2, "b"]] [[1, "a"]]')
+t("collection_helpers", 'print(flatten([1, [2, [3]], [], 4]))\nprint(chunk([1, 2, 3, 4, 5], 2))\nprint(zip([1, 2], ["a", "b"], [True, False]))\nprint(set_union([1, 2, 2], [2, 3], [4, 1]))\nprint(set_intersection([1, 2, 2, 3], [2, 3], [0, 2, 3]))\nprint(set_difference([1, 2, 2, 3, 4], [2], [4]))', '[1, 2, 3, 4]\n[[1, 2], [3, 4], [5]]\n[[1, "a", True], [2, "b", False]]\n[1, 2, 3, 4]\n[2, 3]\n[1, 3]')
+t("flatten_type_error", 'try:\n    flatten(1)\ncatch e:\n    print(e)', "flatten() requires one list")
 t("fstring_basic", 'p = 3\ngap = 1.23456\nname = "카이"\nprint(f"P{p} {name} +{gap:.1f}초")', "P3 카이 +1.2초")
 t("fstring_specs", 'print(f"{1234567:,} {0.256:.1%} {5:03d} {-3:+d} {255:x} {83.456789:.2f} {2.5:8.3f}|{"ab":>4}|{"ab":<4}|{"x":^5}|{{}}")', "1,234,567 25.6% 005 -3 ff 83.46    2.500|  ab|ab  |  x  |{}")
 t("fstring_exprs", "xs = [1, 2]\nd = {'k': 'v'}\nprint(f'{xs[0] + 1} {d[\"k\"]} {len(xs)} {xs}')", '2 v 2 [1, 2]')
@@ -141,12 +154,16 @@ t("match_enum", 'enum Mode:\n    ARCADE\n    SIM\nmatch Mode.SIM:\n    case Mode
 t("throw_catch", 'try:\n    throw "bad tyre"\ncatch e:\n    print(e)\nmake v(x):\n    if x < 0:\n        throw f"negative: {x}"\ntry:\n    v(-2)\ncatch e:\n    print(e)', "bad tyre\nnegative: -2")
 t("throw_uncaught", 'throw "boom"', None, "boom")
 t("assert", 'assert True\ntry:\n    assert 1 == 2, "math"\ncatch e:\n    print(e)', "Assertion failed: math")
+t("error_type_throw", 'try:\n    throw "bad"\ncatch e:\n    print(e, error_type(), error_code())', "bad ThrownError 2")
+t("error_type_runtime", 'try:\n    x = missing\ncatch e:\n    print(e, error_type(), error_code())', "Undefined variable 'missing' RuntimeError 1")
+t("error_type_assert", 'try:\n    assert False\ncatch:\n    print(error_type(), error_code())', "AssertionError 3")
 fails = 0
-for name, code, expect, err, args in T:
+for name, code, expect, err, args, err_count in T:
     p = os.path.join(TMP, f"{name}.nova")
     open(p, "w", newline="").write(code + ("" if code.endswith("\n") else "\n"))
     try:
-        r = subprocess.run([BIN, *args, p], capture_output=True, text=True, timeout=10)
+        r = subprocess.run([BIN, *args, p], capture_output=True, text=True,
+                           encoding="utf-8", timeout=10)
         out, se, rc = r.stdout.strip(), r.stderr, r.returncode
     except subprocess.TimeoutExpired:
         out, se, rc = "", "TIMEOUT", -9
@@ -155,6 +172,7 @@ for name, code, expect, err, args in T:
     if san or rc < 0 or "TIMEOUT" in se: ok = False
     elif expect is not None and out != expect: ok = False
     elif err is not None and err not in se and err not in out: ok = False
+    elif err_count is not None and se.count("Parse error") != err_count: ok = False
     elif expect is not None and rc != 0: ok = False
     if not ok:
         fails += 1

@@ -22,11 +22,18 @@ typedef enum {
     EXPR_FSTRING,
     EXPR_SLICE,
     EXPR_LISTCOMP,
-    EXPR_SUPER /* super(): string_val 에 클래스 이름, ident 는 못 쓰니 lambda_expr 재사용 안 함 */
+    EXPR_SUPER, /* super(): string_val 에 클래스 이름, ident 는 못 쓰니 lambda_expr 재사용 안 함 */
+    EXPR_RUNTIME_VALUE /* evaluator-created temporary call argument; parser AST does not own it */
 } NovaExprKind;
 
 typedef struct NovaExpr NovaExpr;
 typedef struct NovaStmt NovaStmt;
+
+typedef enum {
+    NOVA_ARG_NORMAL = 0,
+    NOVA_ARG_SPREAD_POSITIONAL,
+    NOVA_ARG_SPREAD_KEYWORD
+} NovaArgExpansion;
 
 struct NovaExpr {
     NovaExprKind kind;
@@ -76,6 +83,7 @@ struct NovaExpr {
             NovaExpr** args;
             const char** arg_names;
             int* arg_name_lengths;
+            unsigned char* arg_expansions;
             int arg_count;
             int arg_capacity;
         } call;
@@ -120,6 +128,7 @@ struct NovaExpr {
             NovaExpr* iter;
             NovaExpr* cond;     /* 없으면 NULL */
         } listcomp;
+        struct NovaValue* runtime_value;
     } as;
 };
 
@@ -282,6 +291,8 @@ typedef struct {
     NovaToken current;
     NovaToken previous;
     int had_error;
+    int had_error_total;
+    int panic_mode;
     /* super() 용: 지금 파싱 중인 클래스 이름 · 메서드의 첫 매개변수(self) 이름 */
     const char* cur_class;
     int cur_class_len;
