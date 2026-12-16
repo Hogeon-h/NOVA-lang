@@ -6,8 +6,9 @@ CORE_SRCS := $(filter-out src/main.c,$(SRCS))
 TARGET  := nova
 ASAN_BIN:= nova_asan
 HOST_TEST_BIN := nova_host_test_asan
+BENCH_BIN := nova_bench
 
-.PHONY: all asan test host-test regress clean
+.PHONY: all asan test host-test regress spec-test benchmark clean
 
 all: $(TARGET)
 
@@ -17,7 +18,7 @@ $(TARGET): $(SRCS)
 asan: $(SRCS)
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -g $(SRCS) $(LDFLAGS) -o $(ASAN_BIN)
 
-test: asan host-test
+test: asan host-test regress spec-test
 	@set -e
 	@TMP_DIR=$$(mktemp -d); \
 	trap 'rm -rf "$$TMP_DIR"' EXIT; \
@@ -45,5 +46,14 @@ $(HOST_TEST_BIN): $(CORE_SRCS) tests/host_api.c
 regress: asan
 	python3 tests/regress.py ./$(ASAN_BIN)
 
+spec-test: asan
+	python3 tests/spec_examples.py ./$(ASAN_BIN) docs/spec-v0.4.2.md
+
+benchmark: $(BENCH_BIN)
+	python3 benchmarks/run.py --nova ./$(BENCH_BIN)
+
+$(BENCH_BIN): $(SRCS)
+	$(CC) $(CFLAGS) -O2 $(SRCS) $(LDFLAGS) -o $(BENCH_BIN)
+
 clean:
-	rm -f $(TARGET) $(ASAN_BIN) $(HOST_TEST_BIN)
+	rm -f $(TARGET) $(ASAN_BIN) $(HOST_TEST_BIN) $(BENCH_BIN)

@@ -95,12 +95,20 @@ struct NovaBoundMethod {
 struct NovaEnv {
     NovaEnv* parent;
     int ref_count;
+    int is_evaluator_root;
     char** names;
+    int* name_lens;
+    int* name_index;
+    int name_index_capacity;
     NovaValue* values;
     int count;
     int capacity;
     char** consts;   /* const 로 만든 이름 (다시 넣으면 오류) */
     int const_count;
+    char** global_names;
+    int* global_name_lens;
+    int global_count;
+    int global_capacity;
 };
 
 struct NovaEvaluator {

@@ -99,6 +99,13 @@ static int set_global_value(NovaEvaluator* eval, const char* name, NovaValue val
         }
         g->names = next_names;
 
+        int* next_name_lens = (int*)realloc(g->name_lens, sizeof(int) * (size_t)next_cap);
+        if (!next_name_lens) {
+            nova_free_value(&val);
+            return 0;
+        }
+        g->name_lens = next_name_lens;
+
         NovaValue* next_vals = (NovaValue*)realloc(g->values, sizeof(NovaValue) * (size_t)next_cap);
         if (!next_vals) {
             nova_free_value(&val);
@@ -109,6 +116,10 @@ static int set_global_value(NovaEvaluator* eval, const char* name, NovaValue val
     }
 
     size_t len = strlen(name);
+    if (len > INT_MAX) {
+        nova_free_value(&val);
+        return 0;
+    }
     char* copy = (char*)malloc(len + 1);
     if (!copy) {
         nova_free_value(&val);
@@ -116,8 +127,10 @@ static int set_global_value(NovaEvaluator* eval, const char* name, NovaValue val
     }
     memcpy(copy, name, len + 1);
     g->names[g->count] = copy;
+    g->name_lens[g->count] = (int)len;
     g->values[g->count] = val;
     g->count++;
+    nova_env_index_add(g, g->count - 1);
     return 1;
 }
 

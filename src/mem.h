@@ -28,6 +28,8 @@ NovaEnv* nova_env_new(NovaEnv* parent);
 NovaEnv* nova_env_retain(NovaEnv* env);
 void nova_env_release(NovaEnv* env);
 void nova_env_clear_entries(NovaEnv* env);
+int nova_env_find_name(const NovaEnv* env, const char* name, int len);
+void nova_env_index_add(NovaEnv* env, int entry_index);
 
 char* nova_dup_n(const char* s, int len);
 

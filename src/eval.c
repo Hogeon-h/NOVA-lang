@@ -31,18 +31,6 @@ typedef struct {
     NovaValue value;
 } NovaExecResult;
 
-typedef struct {
-    const NovaEnv* env;
-    char** names;
-    int* name_lens;
-    int count;
-    int capacity;
-} NovaGlobalScopeEntry;
-
-static NovaGlobalScopeEntry* g_global_scopes = NULL;
-static int g_global_scope_count = 0;
-static int g_global_scope_cap = 0;
-
 static void env_set_local(NovaEnv* env, const char* name, int len, NovaValue value);
 static int env_get_raw(const NovaEnv* env, const char* name, int len, NovaValue* out);
 static int env_get_in_eval(const NovaEvaluator* eval, const NovaEnv* env,
@@ -224,57 +212,11 @@ static void set_last_error_type(NovaEvaluator* eval, const char* type) {
 }
 
 /* --- Global Scope Tracking --- */
-
-static NovaGlobalScopeEntry* find_global_scope(const NovaEnv* env, int create) {
-    if (!env) return NULL;
-    for (int i = 0; i < g_global_scope_count; i++) {
-        if (g_global_scopes[i].env == env) {
-            return &g_global_scopes[i];
-        }
-    }
-    if (!create) return NULL;
-
-    if (g_global_scope_count >= g_global_scope_cap) {
-        int next_cap = g_global_scope_cap > 0 ? g_global_scope_cap * 2 : 8;
-        NovaGlobalScopeEntry* next_arr = (NovaGlobalScopeEntry*)realloc(
-            g_global_scopes, sizeof(NovaGlobalScopeEntry) * (size_t)next_cap);
-        if (!next_arr) return NULL;
-        g_global_scopes = next_arr;
-        g_global_scope_cap = next_cap;
-    }
-
-    NovaGlobalScopeEntry* entry = &g_global_scopes[g_global_scope_count++];
-    memset(entry, 0, sizeof(*entry));
-    entry->env = env;
-    return entry;
-}
-
-static void unregister_global_scope(const NovaEnv* env) {
-    if (!env) return;
-    for (int i = 0; i < g_global_scope_count; i++) {
-        if (g_global_scopes[i].env == env) {
-            for (int j = 0; j < g_global_scopes[i].count; j++) {
-                free(g_global_scopes[i].names[j]);
-            }
-            free(g_global_scopes[i].names);
-            free(g_global_scopes[i].name_lens);
-            if (i < g_global_scope_count - 1) {
-                g_global_scopes[i] = g_global_scopes[g_global_scope_count - 1];
-            }
-            g_global_scope_count--;
-            return;
-        }
-    }
-}
-
 static int env_is_declared_global(const NovaEnv* env, const char* name, int len) {
     if (!env || !name || len <= 0) return 0;
-    const NovaGlobalScopeEntry* entry = find_global_scope(env, 0);
-    if (!entry) return 0;
-    for (int i = 0; i < entry->count; i++) {
-        if (entry->name_lens[i] == len &&
-            entry->names[i] &&
-            memcmp(entry->names[i], name, (size_t)len) == 0) {
+    for (int i = 0; i < env->global_count; i++) {
+        if (env->global_name_lens[i] == len && env->global_names[i] &&
+            memcmp(env->global_names[i], name, (size_t)len) == 0) {
             return 1;
         }
     }
@@ -297,25 +239,31 @@ static void env_declare_global(NovaEvaluator* eval, NovaEnv* env, const char* na
         return;
     }
     if (!env_is_declared_global(env, name, len)) {
-        NovaGlobalScopeEntry* entry = find_global_scope(env, 1);
-        if (!entry) {
-            runtime_error(eval, line, "Out of memory registering global declaration");
-            return;
-        }
-
-        if (entry->count >= entry->capacity) {
-            int next_cap = entry->capacity > 0 ? entry->capacity * 2 : 4;
-            char** next_names = (char**)realloc(entry->names, sizeof(char*) * (size_t)next_cap);
-            int* next_lens = (int*)realloc(entry->name_lens, sizeof(int) * (size_t)next_cap);
+        if (env->global_count >= env->global_capacity) {
+            if (env->global_capacity > INT_MAX / 2) {
+                runtime_error(eval, line, "Too many global declarations");
+                return;
+            }
+            int next_capacity = env->global_capacity > 0 ? env->global_capacity * 2 : 4;
+            char** next_names = (char**)malloc(sizeof(char*) * (size_t)next_capacity);
+            int* next_lens = (int*)malloc(sizeof(int) * (size_t)next_capacity);
             if (!next_names || !next_lens) {
-                if (next_names) entry->names = next_names;
-                if (next_lens) entry->name_lens = next_lens;
+                free(next_names);
+                free(next_lens);
                 runtime_error(eval, line, "Out of memory growing global declarations");
                 return;
             }
-            entry->names = next_names;
-            entry->name_lens = next_lens;
-            entry->capacity = next_cap;
+            if (env->global_count > 0) {
+                memcpy(next_names, env->global_names,
+                       sizeof(char*) * (size_t)env->global_count);
+                memcpy(next_lens, env->global_name_lens,
+                       sizeof(int) * (size_t)env->global_count);
+            }
+            free(env->global_names);
+            free(env->global_name_lens);
+            env->global_names = next_names;
+            env->global_name_lens = next_lens;
+            env->global_capacity = next_capacity;
         }
 
         char* copy = nova_dup_n(name, len);
@@ -323,28 +271,14 @@ static void env_declare_global(NovaEvaluator* eval, NovaEnv* env, const char* na
             runtime_error(eval, line, "Out of memory copying global name");
             return;
         }
-        entry->names[entry->count] = copy;
-        entry->name_lens[entry->count] = len;
-        entry->count++;
+        env->global_names[env->global_count] = copy;
+        env->global_name_lens[env->global_count] = len;
+        env->global_count++;
     }
 
     if (eval->globals && env_find_local(eval->globals, name, len) < 0) {
         env_set_local(eval->globals, name, len, nova_val_none());
     }
-}
-
-static void clear_global_scopes(void) {
-    for (int i = 0; i < g_global_scope_count; i++) {
-        for (int j = 0; j < g_global_scopes[i].count; j++) {
-            free(g_global_scopes[i].names[j]);
-        }
-        free(g_global_scopes[i].names);
-        free(g_global_scopes[i].name_lens);
-    }
-    free(g_global_scopes);
-    g_global_scopes = NULL;
-    g_global_scope_count = 0;
-    g_global_scope_cap = 0;
 }
 
 static NovaEnv* resolve_target_env_for_name(const NovaEvaluator* eval, NovaEnv* env,
@@ -1077,14 +1011,7 @@ void nova_print_value(NovaValue val) {
 /* --- Environment (Scope) --- */
 
 static int env_find_local(const NovaEnv* env, const char* name, int len) {
-    if (!env || !name || len < 0) return -1;
-    for (int i = 0; i < env->count; i++) {
-        if ((int)strlen(env->names[i]) == len &&
-            strncmp(env->names[i], name, (size_t)len) == 0) {
-            return i;
-        }
-    }
-    return -1;
+    return nova_env_find_name(env, name, len);
 }
 
 static void env_set_local(NovaEnv* env, const char* name, int len, NovaValue value) {
@@ -1112,6 +1039,13 @@ static void env_set_local(NovaEnv* env, const char* name, int len, NovaValue val
         }
         env->names = next_names;
 
+        int* next_name_lens = (int*)realloc(env->name_lens, sizeof(int) * (size_t)next_cap);
+        if (!next_name_lens) {
+            nova_free_value(&copied);
+            return;
+        }
+        env->name_lens = next_name_lens;
+
         NovaValue* next_vals = (NovaValue*)realloc(env->values, sizeof(NovaValue) * (size_t)next_cap);
         if (!next_vals) {
             nova_free_value(&copied);
@@ -1126,8 +1060,10 @@ static void env_set_local(NovaEnv* env, const char* name, int len, NovaValue val
         return;
     }
     env->names[env->count] = name_copy;
+    env->name_lens[env->count] = len;
     env->values[env->count] = copied;
     env->count++;
+    nova_env_index_add(env, env->count - 1);
 }
 
 static int env_get_raw(const NovaEnv* env, const char* name, int len, NovaValue* out) {
@@ -2439,12 +2375,10 @@ static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
         }
     }
 
-    unregister_global_scope(call_env);
     nova_env_release(call_env);
     return ret_val;
 
 bind_fail_with_env:
-    unregister_global_scope(call_env);
     nova_env_release(call_env);
 bind_fail:
     for (int j = 0; j < param_count; j++) nova_free_value(&bound_vals[j]);
@@ -5652,6 +5586,7 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
 void nova_evaluator_init(NovaEvaluator* eval) {
     if (!eval) return;
     eval->globals = nova_env_new(NULL);
+    if (eval->globals) eval->globals->is_evaluator_root = 1;
     eval->user_data = NULL;
     eval->had_error = 0;
     eval->caught_error = 0;
@@ -5693,7 +5628,6 @@ void nova_evaluator_free(NovaEvaluator* eval) {
         free(m);
         eval->modules = NULL;
     }
-    clear_global_scopes();
     eval->user_data = NULL;
 }
 

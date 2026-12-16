@@ -12,6 +12,21 @@ static NovaValue native_raise_network_error(NovaEvaluator* eval, int argc,
     return nova_val_none();
 }
 
+static NovaEvaluator* evaluator_to_destroy;
+
+static NovaValue native_destroy_evaluator(NovaEvaluator* eval, int argc,
+                                          const NovaValue* argv, void* user_data) {
+    (void)eval;
+    (void)argc;
+    (void)argv;
+    (void)user_data;
+    if (evaluator_to_destroy) {
+        nova_evaluator_free(evaluator_to_destroy);
+        evaluator_to_destroy = NULL;
+    }
+    return nova_val_none();
+}
+
 static int global_string_equals(const NovaEvaluator* eval, const char* name,
                                 const char* expected) {
     const char* value = NULL;
@@ -70,6 +85,52 @@ int main(void) {
         !eval.last_error_type || strcmp(eval.last_error_type, "NetworkError") != 0 ||
         eval.last_error_code != 73) {
         fprintf(stderr, "the last typed error metadata did not survive the next host call\n");
+        goto cleanup;
+    }
+
+    if (nova_host_eval_string(&eval,
+            "make explode():\n"
+            "    throw 'failure'\n"
+            "explode()")) {
+        fprintf(stderr, "uncaught runtime error was not reported\n");
+        goto cleanup;
+    }
+    if (!nova_host_eval_string(&eval, "after_error = True") || eval.had_error ||
+        eval.call_depth != 0) {
+        fprintf(stderr, "evaluator did not recover after an uncaught runtime error\n");
+        goto cleanup;
+    }
+
+    NovaEvaluator peer;
+    nova_evaluator_init(&peer);
+    if (!nova_host_eval_string(&peer, "peer_ready = True") ||
+        !nova_host_register_fn(&eval, "destroy_peer", native_destroy_evaluator)) {
+        fprintf(stderr, "failed to initialize evaluator independence check\n");
+        nova_evaluator_free(&peer);
+        goto cleanup;
+    }
+    evaluator_to_destroy = &peer;
+    if (!nova_host_eval_string(&eval,
+            "counter = 0\n"
+            "make bump():\n"
+            "    global counter\n"
+            "    destroy_peer()\n"
+            "    counter += 1\n"
+            "bump()")) {
+        fprintf(stderr, "active evaluator failed while another evaluator was destroyed\n");
+        if (evaluator_to_destroy) nova_evaluator_free(evaluator_to_destroy);
+        evaluator_to_destroy = NULL;
+        goto cleanup;
+    }
+    if (evaluator_to_destroy) {
+        fprintf(stderr, "native evaluator cleanup callback was not invoked\n");
+        nova_evaluator_free(evaluator_to_destroy);
+        evaluator_to_destroy = NULL;
+        goto cleanup;
+    }
+    double counter = 0;
+    if (!nova_host_get_number(&eval, "counter", &counter) || counter != 1) {
+        fprintf(stderr, "destroying a peer evaluator changed active global scope behavior\n");
         goto cleanup;
     }
 

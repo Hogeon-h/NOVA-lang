@@ -1,5 +1,6 @@
 #include "mem.h"
 #include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -320,6 +321,86 @@ NovaEnv* nova_env_retain(NovaEnv* env) {
     return env;
 }
 
+#define NOVA_ENV_INDEX_THRESHOLD 8
+
+static uint32_t nova_env_hash_name(const char* name, int len) {
+    uint32_t hash = 2166136261u;
+    for (int i = 0; i < len; i++) {
+        hash ^= (unsigned char)name[i];
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
+static void nova_env_index_disable(NovaEnv* env) {
+    free(env->name_index);
+    env->name_index = NULL;
+    env->name_index_capacity = 0;
+}
+
+static int nova_env_index_rebuild(NovaEnv* env) {
+    int capacity = 16;
+    while (env->count > capacity - capacity / 3) {
+        if (capacity > INT_MAX / 2) return 0;
+        capacity *= 2;
+    }
+    int* index = (int*)calloc((size_t)capacity, sizeof(int));
+    if (!index) return 0;
+    uint32_t mask = (uint32_t)(capacity - 1);
+    for (int i = 0; i < env->count; i++) {
+        uint32_t slot = nova_env_hash_name(env->names[i], env->name_lens[i]) & mask;
+        while (index[slot] != 0) slot = (slot + 1) & mask;
+        index[slot] = i + 1;
+    }
+    free(env->name_index);
+    env->name_index = index;
+    env->name_index_capacity = capacity;
+    return 1;
+}
+
+int nova_env_find_name(const NovaEnv* env, const char* name, int len) {
+    if (!env || !name || len < 0) return -1;
+    if (env->count >= NOVA_ENV_INDEX_THRESHOLD && env->name_index &&
+        env->name_index_capacity > 0) {
+        uint32_t mask = (uint32_t)(env->name_index_capacity - 1);
+        uint32_t slot = nova_env_hash_name(name, len) & mask;
+        for (int probes = 0; probes < env->name_index_capacity; probes++) {
+            int entry = env->name_index[slot];
+            if (entry == 0) return -1;
+            int index = entry - 1;
+            if (env->name_lens[index] == len &&
+                memcmp(env->names[index], name, (size_t)len) == 0) {
+                return index;
+            }
+            slot = (slot + 1) & mask;
+        }
+        return -1;
+    }
+    for (int i = 0; i < env->count; i++) {
+        if (env->name_lens[i] == len &&
+            memcmp(env->names[i], name, (size_t)len) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void nova_env_index_add(NovaEnv* env, int entry_index) {
+    if (!env || entry_index < 0 || entry_index >= env->count ||
+        env->count < NOVA_ENV_INDEX_THRESHOLD) {
+        return;
+    }
+    if (!env->name_index ||
+        env->count > env->name_index_capacity - env->name_index_capacity / 3) {
+        if (!nova_env_index_rebuild(env)) nova_env_index_disable(env);
+        return;
+    }
+    uint32_t mask = (uint32_t)(env->name_index_capacity - 1);
+    uint32_t slot = nova_env_hash_name(env->names[entry_index], env->name_lens[entry_index]) & mask;
+    while (env->name_index[slot] != 0) slot = (slot + 1) & mask;
+    env->name_index[slot] = entry_index + 1;
+}
+
 void nova_env_clear_entries(NovaEnv* env) {
     if (!env) return;
 
@@ -328,6 +409,9 @@ void nova_env_clear_entries(NovaEnv* env) {
     int count = env->count;
 
     env->names = NULL;
+    free(env->name_lens);
+    env->name_lens = NULL;
+    nova_env_index_disable(env);
     env->values = NULL;
     env->count = 0;
     env->capacity = 0;
@@ -341,6 +425,13 @@ void nova_env_clear_entries(NovaEnv* env) {
     free(env->consts);
     env->consts = NULL;
     env->const_count = 0;
+    for (int i = 0; i < env->global_count; i++) free(env->global_names[i]);
+    free(env->global_names);
+    free(env->global_name_lens);
+    env->global_names = NULL;
+    env->global_name_lens = NULL;
+    env->global_count = 0;
+    env->global_capacity = 0;
     free(values);
 }
 
@@ -376,7 +467,7 @@ void nova_env_release(NovaEnv* env) {
         nova_env_dispose(env);
         return;
     }
-    nova_env_try_break_cycle(env);
+    if (!env->is_evaluator_root) nova_env_try_break_cycle(env);
 }
 
 /* 순환 참조 정리: 함수 안에서 정의한 함수(make/lambda)나 class 는 자기가 정의된 env 를 클로저로 잡고,
@@ -384,7 +475,7 @@ void nova_env_release(NovaEnv* env) {
    밖에서 이 env 에 닿을 방법이 없으므로 내용을 비워 순환을 끊는다.
    밖으로 나간 경우(반환 · 다른 변수 · 리스트에 저장)는 그 복사본이 참조를 하나 더 들고 있어서 여기 안 걸린다 */
 void nova_env_try_break_cycle(NovaEnv* env) {
-    if (!env || env->ref_count <= 0) return;
+    if (!env || env->ref_count <= 0 || env->is_evaluator_root) return;
     if (env->ref_count <= env->count && env->ref_count == nova_env_self_refs(env)) {
         env->ref_count++; /* 비우는 동안 해제되지 않게 */
         nova_env_clear_entries(env);

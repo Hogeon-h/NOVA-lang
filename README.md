@@ -4,7 +4,9 @@
 
 Built with **C**, NOVA aims to combine simple syntax with a portable runtime and flexible host-engine interoperability.
 
-> **Current Version:** v0.4.2 (Pre-release)
+> **Current Version:** v0.5.0 (Pre-release)
+
+See [the v0.4.2 language specification](docs/spec-v0.4.2.md) for the implemented language syntax and runtime contracts. The v0.5.0 release focuses on runtime stability and validation; it does not add language features.
 
 > **Development Status:** NOVA currently supports dynamic typing, functions (including `*args` / `**kwargs`), closures, lambdas, classes with inheritance, `try`/`catch`/`throw`, `match`, keyword arguments, global declarations, constants and enums, modules (`import`), lists, dicts, UTF-8 strings with f-strings and slices, collection and string utilities, and C host integration. Its runtime includes reference-counted memory management, Copy-on-Write (CoW) lists and dicts, and host safety limits for recursion and infinite loops. Development is ongoing, with a focus on runtime stability, memory safety, and language improvements.
 
@@ -20,7 +22,7 @@ Built with **C**, NOVA aims to combine simple syntax with a portable runtime and
 
 ---
 
-## Language Features (v0.4.2)
+## Language Features (v0.5.0)
 
 ### 1. Syntax and Variables
 
@@ -308,19 +310,85 @@ This architecture provides the foundation for embedding NOVA into game engines a
 
 ---
 
+## Performance Benchmarks
+
+Run `make benchmark` to compare NOVA with Python, Lua 5.4, and Wren on loops, function calls, global lookup width, closure lookup depth, list access, dictionary access, and string splitting. Workloads use matching iteration counts and explicit-loop collection setup, and each runtime must produce the same expected result. The runner performs three warmups and reports the median of 15 timed processes by default. It alternates runtime order between samples. NOVA is built with `-O2`; timings include process startup and source parsing. The `NOVA/Python` ratio is NOVA time divided by Python time, so values above `1` mean NOVA took longer.
+
+On Linux, separate runs sample each process's `VmHWM` from `/proc` and report median peak resident set size (RSS). This is process memory, not cumulative allocation volume. Only a Lua 5.4 executable named `lua5.4` is auto-detected; a different version is not a valid substitute. Lua 5.4 and Wren are optional; missing interpreters are reported and skipped. Use `--runs N`, `--warmups N`, or `--no-memory` to adjust the run.
+
+Sample local baseline (not a cross-machine performance claim):
+
+| Workload | NOVA | Python | NOVA/Python | NOVA CV | Python CV |
+|---|---:|---:|---:|---:|---:|
+| Loops | 0.053 s | 0.046 s | 1.15x | 6.24% | 21.40% |
+| Function calls | 0.062 s | 0.033 s | 1.90x | 20.13% | 26.06% |
+| Global lookup width | 0.023 s | 0.024 s | 0.98x | 13.34% | 15.91% |
+| Closure lookup depth | 0.018 s | 0.019 s | 0.92x | 28.01% | 21.76% |
+| List access | 0.044 s | 0.037 s | 1.20x | 10.82% | 20.82% |
+| Dictionary access | 0.047 s | 0.045 s | 1.05x | 16.21% | 21.35% |
+| String split | 0.008 s | 0.019 s | 0.46x | 21.39% | 10.73% |
+
+| Workload | NOVA peak RSS | Python peak RSS |
+|---|---:|---:|
+| Loops | 2.05 MiB | 9.86 MiB |
+| Function calls | 2.11 MiB | 9.88 MiB |
+| Global lookup width | 2.08 MiB | 9.94 MiB |
+| Closure lookup depth | 2.09 MiB | 9.92 MiB |
+| List access | 2.11 MiB | 9.85 MiB |
+| Dictionary access | 2.12 MiB | 9.86 MiB |
+| String split | 2.11 MiB | 9.83 MiB |
+
+Environment: Linux x86_64 container (2 vCPU, AMD EPYC 7763), GCC 13.3.0, Python 3.14.2; 15-run medians after 3 warmups. The CV is sample standard deviation divided by mean; the observed 6.24-28.01% spread is high, so treat these as noisy diagnostics, not optimization proof. A separate 50-run check also showed high variance. Lua 5.4 and Wren were not installed, so they are not represented in this baseline.
+
+### Evaluator Profiling and Optimizations
+
+GCC `gprof` profiles were collected from optimized (`-O2 -pg`) builds using a two-million-iteration loop and a one-million-call function workload. In the initial loop profile, `env_find_local` accounted for 53.0% of sampled time across about 8 million calls. Caching binding-name lengths reduced its sampled share to 34.6%; the lookup count remained the same, so the scan itself is still a candidate for future work.
+
+The function profile showed `nova_env_try_break_cycle` at 15.3% across about 2 million calls. Calls releasing an evaluator-owned global environment were repeatedly scanning its bindings even though `nova_evaluator_free()` explicitly clears that environment. Root environments are now marked and skip this scan; local closure environments retain cycle detection.
+
+Environment lookup now uses a hybrid index: scopes with fewer than eight bindings keep linear lookup, while larger scopes use a per-environment open-addressed name index. Binding lengths are cached in both paths. If index allocation fails, the index is discarded and lookup safely falls back to the linear path. The index is updated for script and C Host API bindings and freed with its environment.
+
+These profile percentages are directional: `gprof` samples at 10 ms resolution and instrumentation changes runtime cost. The shared development container also showed high benchmark CV, so the cross-language table above is not proof of optimization speedup. The next profile target is AST statement dispatch (`exec_stmt`); Bytecode VM work remains separate until profiling on a stable host justifies it.
+
+---
+
 ## Development Roadmap
 
 - Define concrete requirements for any additional general-purpose standard-library helpers before adding new APIs.
+- Re-profile environment lookup by scope size and closure depth, and investigate AST statement dispatch after collecting stable-host measurements.
 - Keep bytecode VM conversion and hot-path optimization as a separate investigation until profiling identifies an evaluator bottleneck.
 
 ---
 
 ## Changelog
 
+### v0.5.0 (Pre-release) — Runtime Stability
+
+**Reliability and memory validation**
+
+- Moved `global` declaration tracking into each environment so freeing one evaluator cannot erase another evaluator's runtime state
+- Added host API checks for recovery after an uncaught error and evaluator independence during a reentrant native callback
+- Expanded sanitizer-backed regressions to cover repeated CoW allocation, mutual closure cycles, nested escaped closures, and exception-path cleanup
+- Cached environment binding name lengths to avoid repeated `strlen` work during local lookup
+- Skipped closure-cycle scans for evaluator-owned globals, which are explicitly cleared during evaluator teardown
+- Added a per-environment name index for scopes with at least eight bindings, retaining linear lookup for smaller scopes and a safe linear fallback if index allocation fails
+- The regression suite now passes 151 cases under ASan/UBSan/LSan; this is evidence for tested paths, not a guarantee that all memory issues are eliminated
+
+**Documentation and benchmarks**
+
+- Added the v0.4.2 implementation-grounded language specification covering syntax, errors, modules, and the C host API
+- Added `make benchmark` with matched collection setup, Lua 5.4 validation, result checks, timing ratios and CV, and Linux peak-RSS sampling
+- No language features were added in this release
+
+**C host compatibility**
+
+- `NovaEnv` layout changed; rebuild hosts or bindings that mirror public NOVA structs
+
 ### v0.4.2 (Pre-release)
 
 **Reliability and tooling**
 
+- Added an implementation-grounded v0.4.2 language specification covering syntax, runtime behavior, errors, modules, and the C host API
 - Added a C host API integration test for typed error propagation, recovery on subsequent host calls, and preservation of the last error metadata
 - Run the host API test under ASan/UBSan/LSan with `make test`, and added a Windows MSVC build/run step to CI
 - Verified the host API test with Valgrind; no definite or indirect leaks detected
@@ -401,7 +469,8 @@ NOVA-lang/
 ├── Makefile
 ├── docs/
 │   ├── spec-v0.1.md
-│   └── spec-v0.2.md
+│   ├── spec-v0.2.md
+│   └── spec-v0.4.2.md
 ├── src/
 │   ├── main.c        # CLI
 │   ├── lexer.c       # tokens
@@ -443,6 +512,8 @@ make asan       # ./nova_asan (ASan/UBSan/LSan)
 make test       # sanitizer checks
 make host-test  # typed C host API test
 make regress    # regression suite
+make spec-test  # execute NOVA examples embedded in the language specification
+make benchmark  # local NOVA/Python/Lua 5.4/Wren benchmarks (available runtimes)
 ```
 
 ---

@@ -9,6 +9,10 @@ T = []
 def t(name, code, expect, err=None, args=(), err_count=None):
     T.append((name, code, expect, err, args, err_count))
 
+wide_local_bindings = "\n".join(f"    slot{i} = {i}" for i in range(40))
+t("env_index_growth", "make inspect():\n" + wide_local_bindings +
+    "\n    slot17 = 100\n    return slot0 + slot17 + slot39\nprint(inspect())", "139")
+
 t("arith", 'print(1 + 2 * 3, 7 // 2, 7 % 3, 2 ^ 10, 7 / 2)', "7 3 1 1024 3.5")
 t("compound", 'x = 10\nx += 5\nx -= 3\nx *= 2\nx /= 4\nprint(x)\ny = 17\ny //= 5\nprint(y)\nz = 17\nz %= 5\nprint(z)', "6\n3\n2")
 t("compound_list", 'a = [1, 2]\na[0] *= 10\na[1] += 1\nprint(a)', "[10, 3]")
@@ -44,6 +48,10 @@ t("class_two_instances", 'class P:\n    make init(self, v):\n        self.v = v\
 t("class_method_ref", 'class P:\n    make init(self):\n        self.items = []\n    make add(self, x):\n        push(self.items, x)\np = P()\np.add(1)\np.add(2)\nprint(p.items)', "[1, 2]")
 t("class_in_list", 'class P:\n    make init(self, v):\n        self.v = v\nps = [P(1), P(2)]\nfor p in ps:\n    print(p.v)', "1\n2")
 t("class_loop_leak", 'class P:\n    make init(self, v):\n        self.v = v\n    make get(self):\n        return self.v\ni = 0\ns = 0\nwhile i < 300:\n    p = P(i)\n    s += p.get()\n    i += 1\nprint(s)', "44850")
+t("memory_stress", 'make exercise(i):\n    xs = [i, [i + 1]]\n    ys = xs\n    push(ys[1], i + 2)\n    d = {"value": i}\n    e = d\n    e["value"] = i + 1\n    make add(x):\n        return x + i\n    assert xs[1] == [i + 1]\n    assert ys[1] == [i + 1, i + 2]\n    assert d["value"] == i\n    assert e["value"] == i + 1\n    return [xs, ys, d, e, add]\ni = 0\ntotal = 0\nwhile i < 3000:\n    values = exercise(i)\n    fn = values[4]\n    total += fn(i)\n    i += 1\nprint(total)', "8997000")
+t("mutual_closure_cycle", 'make make_pair(seed):\n    make even(n):\n        if n == 0:\n            return seed\n        return odd(n - 1)\n    make odd(n):\n        if n == 0:\n            return seed + 1\n        return even(n - 1)\n    return [even, odd]\ni = 0\ntotal = 0\nwhile i < 2000:\n    pair = make_pair(i)\n    total += pair[0](4) + pair[1](4)\n    i += 1\nprint(total)', "4000000")
+t("nested_closure_lifetime", 'make outer(seed):\n    state = [seed]\n    make middle(step):\n        make inner():\n            state[0] += step\n            return state[0]\n        return inner\n    return middle(3)\ni = 0\ntotal = 0\nwhile i < 2000:\n    f = outer(i)\n    total += f()\n    total += f()\n    i += 1\nprint(total)', "4016000")
+t("exception_closure_cleanup", 'make allocate_then_throw(n):\n    values = []\n    for i in range(n):\n        push(values, [i, {"value": i}])\n    make capture():\n        return values\n    make fail():\n        throw "expected"\n    fail()\ni = 0\nwhile i < 100:\n    try:\n        allocate_then_throw(50)\n    catch:\n        pass\n    i += 1\nprint("recovered")', "recovered")
 t("try_catch", 'try:\n    x = 1 / 0\ncatch e:\n    print("caught")\nprint("after")', "caught\nafter")
 t("try_catch_undef", 'try:\n    print(nope)\ncatch e:\n    print("err:", e)\nprint("go")', "err: Undefined variable 'nope'\ngo")
 t("try_quiet", 'try:\n    x = nope\ncatch:\n    pass\nprint("ok")', "ok")
