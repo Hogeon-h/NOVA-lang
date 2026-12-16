@@ -107,6 +107,8 @@ static NovaValue make_bound_method_value(NovaValue receiver, NovaValue method) {
 static int instance_find_prop(const NovaInstance* inst, const char* name, int len) {
     if (!inst || !name || len < 0) return -1;
     for (int i = 0; i < inst->prop_count; i++) {
+        /* 첫 글자가 다르면 아래 비교도 반드시 실패하므로 strlen 을 건너뛴다 (결과는 같다) */
+        if (len > 0 && inst->prop_names[i][0] != name[0]) continue;
         if ((int)strlen(inst->prop_names[i]) == len &&
             strncmp(inst->prop_names[i], name, (size_t)len) == 0) {
             return i;
@@ -1090,6 +1092,64 @@ static int env_get_in_eval(const NovaEvaluator* eval, const NovaEnv* env,
     return env_get_raw(env, name, len, out);
 }
 
+/* 변수 읽기 (env_get_in_eval 과 결과가 같다). 이름을 지난번에 찾은 자리(몇 번째 env 의 몇 번 칸)를
+   식 노드에 기억해 두고, 다음에는 그 자리부터 확인한다. 기억한 자리보다 가까운 env 에 같은 이름이 생겼거나
+   칸의 이름이 다르면 기억을 버리고 처음부터 찾으므로 결과는 항상 원래 방식과 같다 */
+static int env_get_var_cached(const NovaEvaluator* eval, const NovaEnv* env, NovaExpr* expr, NovaValue* out) {
+    const char* nm = expr->as.ident.start;
+    int nl = expr->as.ident.length;
+    if (!env || !nm || nl < 0) return 0;
+    const NovaEnv* start = env;
+    if (env->global_count > 0 && eval->globals && env != eval->globals &&
+        env_is_declared_global(env, nm, nl)) {
+        start = eval->globals;
+    }
+    int depth = expr->as.ident.cache_depth;
+    int slot = expr->as.ident.cache_slot;
+    if (depth >= 0 && slot >= 0) {
+        const NovaEnv* cur = start;
+        int d = 0;
+        while (d < depth && cur) {
+            if (nova_env_find_name(cur, nm, nl) >= 0) break; /* 더 가까운 곳에 같은 이름 → 기억이 틀림 */
+            cur = cur->parent;
+            d++;
+        }
+        if (d == depth && cur && slot < cur->count && cur->name_lens[slot] == nl &&
+            memcmp(cur->names[slot], nm, (size_t)nl) == 0) {
+            *out = nova_clone_value(cur->values[slot]);
+            return 1;
+        }
+    }
+    int d = 0;
+    for (const NovaEnv* cur = start; cur; cur = cur->parent, d++) {
+        int idx = nova_env_find_name(cur, nm, nl);
+        if (idx >= 0) {
+            expr->as.ident.cache_depth = d;
+            expr->as.ident.cache_slot = idx;
+            *out = nova_clone_value(cur->values[idx]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* eval_call 이 이름으로 바로 처리하는 내장 함수들 (아래 if 사슬과 같은 목록이어야 한다).
+   여기 없는 이름은 if 사슬을 건너뛰고 바로 일반 호출로 간다 */
+static const char* const k_call_chain_builtins[] = {
+    "print", "type", "str", "num", "reverse", "unique", "sorted", "sort", "min", "max",
+    "abs", "floor", "round", "ceil", "count", "find", "repeat", "sum", "len", "push",
+    "pop", "clear", "contains", "insert", "index", "remove", "slice", "upper", "lower", "trim",
+    "strip", "pad_left", "pad_right", "split", "replace", "join", "starts_with", "ends_with", "range", "xor"
+};
+
+static int is_call_chain_builtin(const char* nm, int nl) {
+    for (size_t i = 0; i < sizeof(k_call_chain_builtins) / sizeof(k_call_chain_builtins[0]); i++) {
+        const char* b = k_call_chain_builtins[i];
+        if ((int)strlen(b) == nl && strncmp(nm, b, (size_t)nl) == 0) return 1;
+    }
+    return 0;
+}
+
 static void runtime_error_typed(NovaEvaluator* eval, int line,
                                 const char* type, int code, const char* msg) {
     if (!eval) return;
@@ -2043,9 +2103,56 @@ static int find_param_index(const char* const* params, const int* param_lens,
 
 static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
                                     int argc, const NovaValue* argv,
+                                    NovaValue* steal_argv,
                                     const char* const* arg_names,
                                     const int* arg_name_lens,
                                     int line);
+
+/* 함수 호출 env 재사용: 호출이 끝났을 때 아무도 env 를 붙잡지 않았으면(클로저로 안 나감)
+   해제하지 않고 비워서 모아 두었다가 다음 호출에 다시 쓴다 → 호출마다 malloc/free 를 안 한다.
+   evaluator 마다 따로 두어서 여러 evaluator 를 다른 스레드에서 돌려도 안전하다 */
+#define NOVA_ENV_CACHE_MAX 64
+#define NOVA_ENV_CACHE_MAX_CAPACITY 64 /* 변수가 아주 많았던 env 는 메모리를 붙잡지 않게 그냥 해제 */
+typedef struct {
+    NovaEnv* items[NOVA_ENV_CACHE_MAX];
+    int count;
+} NovaEnvCache;
+
+static NovaEnv* call_env_acquire(NovaEvaluator* eval, NovaEnv* parent) {
+    NovaEnvCache* cache = (NovaEnvCache*)eval->env_cache;
+    if (cache && cache->count > 0) {
+        NovaEnv* env = cache->items[--cache->count];
+        nova_env_reuse(env, parent);
+        return env;
+    }
+    return nova_env_new(parent);
+}
+
+static void call_env_finish(NovaEvaluator* eval, NovaEnv* env) {
+    if (!env) return;
+    if (env->ref_count == 1 && !env->is_evaluator_root &&
+        env->capacity <= NOVA_ENV_CACHE_MAX_CAPACITY) {
+        NovaEnvCache* cache = (NovaEnvCache*)eval->env_cache;
+        if (!cache) {
+            cache = (NovaEnvCache*)calloc(1, sizeof(NovaEnvCache));
+            eval->env_cache = cache;
+        }
+        if (cache && cache->count < NOVA_ENV_CACHE_MAX) {
+            nova_env_recycle(env);
+            cache->items[cache->count++] = env;
+            return;
+        }
+    }
+    nova_env_release(env);
+}
+
+static void env_cache_free(NovaEvaluator* eval) {
+    NovaEnvCache* cache = (NovaEnvCache*)eval->env_cache;
+    if (!cache) return;
+    eval->env_cache = NULL;
+    for (int i = 0; i < cache->count; i++) nova_env_release(cache->items[i]);
+    free(cache);
+}
 
 /* 재귀가 너무 깊으면 C 스택이 넘쳐 호스트(게임)까지 죽는다 → 그 전에 NOVA 오류로 멈춘다.
    호출 경로마다 스택을 쓰는 양이 달라서(2KB ~ 10KB) 호출 횟수 대신 실제로 쓴 스택 크기로 막는다.
@@ -2065,11 +2172,28 @@ static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
 #define NOVA_MAX_CALL_DEPTH 1000
 #endif
 
+static NovaValue call_value_checked(NovaEvaluator* eval, NovaValue callee,
+                                    int argc, const NovaValue* argv,
+                                    NovaValue* steal_argv,
+                                    const char* const* arg_names,
+                                    const int* arg_name_lens,
+                                    int line);
+
 NovaValue nova_call_value_kw(NovaEvaluator* eval, NovaValue callee,
                              int argc, const NovaValue* argv,
                              const char* const* arg_names,
                              const int* arg_name_lens,
                              int line) {
+    return call_value_checked(eval, callee, argc, argv, NULL, arg_names, arg_name_lens, line);
+}
+
+/* steal_argv 가 있으면 (argv 와 같은 배열) 인자 값을 복사하지 않고 가져간다. 가져간 칸은 None 이 된다 */
+static NovaValue call_value_checked(NovaEvaluator* eval, NovaValue callee,
+                                    int argc, const NovaValue* argv,
+                                    NovaValue* steal_argv,
+                                    const char* const* arg_names,
+                                    const int* arg_name_lens,
+                                    int line) {
     /* 지역 변수 주소 대신 프레임 주소: ASan 은 지역 변수를 가짜 스택(힙)에 두기도 해서 */
 #if defined(_MSC_VER)
     const char* here = (const char*)_AddressOfReturnAddress();
@@ -2086,7 +2210,7 @@ NovaValue nova_call_value_kw(NovaEvaluator* eval, NovaValue callee,
         return nova_val_none();
     }
     eval->call_depth++;
-    NovaValue r = call_value_kw_impl(eval, callee, argc, argv, arg_names, arg_name_lens, line);
+    NovaValue r = call_value_kw_impl(eval, callee, argc, argv, steal_argv, arg_names, arg_name_lens, line);
     eval->call_depth--;
     if (eval->call_depth == 0) eval->stack_base = NULL;
     return r;
@@ -2094,6 +2218,7 @@ NovaValue nova_call_value_kw(NovaEvaluator* eval, NovaValue callee,
 
 static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
                                     int argc, const NovaValue* argv,
+                                    NovaValue* steal_argv,
                                     const char* const* arg_names,
                                     const int* arg_name_lens,
                                     int line) {
@@ -2119,7 +2244,7 @@ static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
             NovaValue init_fn = nova_val_func(init_decl, init_owner->closure ? init_owner->closure : eval->globals);
             NovaValue bound_init = make_bound_method_value(inst_val, init_fn);
             nova_free_value(&init_fn);
-            NovaValue init_ret = call_value_kw_impl(eval, bound_init, argc, argv,
+            NovaValue init_ret = call_value_kw_impl(eval, bound_init, argc, argv, steal_argv,
                                                    arg_names, arg_name_lens, line);
             nova_free_value(&init_ret);
             nova_free_value(&bound_init);
@@ -2143,6 +2268,8 @@ static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
             return nova_val_none();
         }
         int total_argc = argc + 1;
+        /* 여기는 저장해 둔 바운드 메서드를 부를 때만 온다 (obj.m(...) 는 바로 부르는 길로 감).
+           재귀 한도를 줄이지 않으려고 스택 배열 대신 힙을 쓴다 */
         NovaValue* full_argv = (NovaValue*)calloc((size_t)total_argc, sizeof(NovaValue));
         const char** full_names = (const char**)calloc((size_t)total_argc, sizeof(const char*));
         int* full_lens = (int*)calloc((size_t)total_argc, sizeof(int));
@@ -2161,7 +2288,8 @@ static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
             full_names[i + 1] = arg_names ? arg_names[i] : NULL;
             full_lens[i + 1] = arg_name_lens ? arg_name_lens[i] : 0;
         }
-        NovaValue out = call_value_kw_impl(eval, bm->method, total_argc, full_argv,
+        /* receiver 는 빌린 값이라 가져가면 안 된다 → 여기서는 인자를 복사한다 */
+        NovaValue out = call_value_kw_impl(eval, bm->method, total_argc, full_argv, NULL,
                                            full_names, full_lens, line);
         free(full_argv);
         free(full_names);
@@ -2225,11 +2353,20 @@ static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
         return nova_val_none();
     }
 
+    /* 매개변수가 적으면 (거의 항상) 스택 배열을 쓴다 */
+    NovaValue bound_buf[8];
+    int bound_set_buf[8];
     NovaValue* bound_vals = NULL;
     int* bound_set = NULL;
+    int bind_on_heap = param_count > 8;
     if (param_count > 0) {
-        bound_vals = (NovaValue*)calloc((size_t)param_count, sizeof(NovaValue));
-        bound_set = (int*)calloc((size_t)param_count, sizeof(int));
+        if (bind_on_heap) {
+            bound_vals = (NovaValue*)calloc((size_t)param_count, sizeof(NovaValue));
+            bound_set = (int*)calloc((size_t)param_count, sizeof(int));
+        } else {
+            bound_vals = bound_buf;
+            bound_set = bound_set_buf;
+        }
         if (!bound_vals || !bound_set) {
             free(bound_vals);
             free(bound_set);
@@ -2240,6 +2377,7 @@ static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
         }
         for (int i = 0; i < param_count; i++) {
             bound_vals[i] = nova_val_none();
+            bound_set[i] = 0;
         }
     }
 
@@ -2254,7 +2392,12 @@ static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
                 goto bind_fail;
             }
             if (pos_idx < param_count) {
-                bound_vals[pos_idx] = argv ? nova_clone_value(argv[i]) : nova_val_none();
+                if (steal_argv) {
+                    bound_vals[pos_idx] = steal_argv[i];
+                    steal_argv[i] = nova_val_none();
+                } else {
+                    bound_vals[pos_idx] = argv ? nova_clone_value(argv[i]) : nova_val_none();
+                }
                 bound_set[pos_idx++] = 1;
             } else if (varargs) {
                 if (!nova_list_append(varargs, argv ? argv[i] : nova_val_none())) {
@@ -2285,7 +2428,12 @@ static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
                 runtime_errorf(eval, line, "Multiple values for argument '%.*s'", klen, kname);
                 goto bind_fail;
             }
-            bound_vals[slot] = argv ? nova_clone_value(argv[i]) : nova_val_none();
+            if (steal_argv) {
+                bound_vals[slot] = steal_argv[i];
+                steal_argv[i] = nova_val_none();
+            } else {
+                bound_vals[slot] = argv ? nova_clone_value(argv[i]) : nova_val_none();
+            }
             bound_set[slot] = 1;
             continue;
         }
@@ -2314,7 +2462,7 @@ static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
     }
 
     NovaEnv* parent_env = callee.as.func_val.closure ? callee.as.func_val.closure : eval->globals;
-    NovaEnv* call_env = nova_env_new(parent_env);
+    NovaEnv* call_env = call_env_acquire(eval, parent_env);
     if (!call_env) {
         runtime_error(eval, line, "Out of memory creating function call scope");
         goto bind_fail;
@@ -2336,24 +2484,21 @@ static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
                 goto bind_fail_with_env;
             }
         }
-        env_set_local(call_env, params[i], param_lens[i], bound_vals[i]);
+        /* 값은 복사하지 않고 env 로 옮긴다. 이름은 함수 선언 AST 에서 빌린다 */
+        nova_env_push_owned(call_env, decl, params[i], param_lens[i], bound_vals[i]);
+        bound_vals[i] = nova_val_none();
     }
 
-    for (int j = 0; j < param_count; j++) {
-        nova_free_value(&bound_vals[j]);
+    if (bind_on_heap) {
+        free(bound_vals);
+        free(bound_set);
     }
-    free(bound_vals);
-    free(bound_set);
 
     if (varargs) {
-        NovaValue packed = nova_val_list_take(varargs);
-        env_set_local(call_env, vararg_name, vararg_len, packed);
-        nova_free_value(&packed);
+        nova_env_push_owned(call_env, decl, vararg_name, vararg_len, nova_val_list_take(varargs));
     }
     if (kwargs) {
-        NovaValue packed = nova_val_dict_take(kwargs);
-        env_set_local(call_env, kwarg_name, kwarg_len, packed);
-        nova_free_value(&packed);
+        nova_env_push_owned(call_env, decl, kwarg_name, kwarg_len, nova_val_dict_take(kwargs));
     }
 
     NovaValue ret_val = nova_val_none();
@@ -2375,15 +2520,17 @@ static NovaValue call_value_kw_impl(NovaEvaluator* eval, NovaValue callee,
         }
     }
 
-    nova_env_release(call_env);
+    call_env_finish(eval, call_env);
     return ret_val;
 
 bind_fail_with_env:
-    nova_env_release(call_env);
+    call_env_finish(eval, call_env);
 bind_fail:
     for (int j = 0; j < param_count; j++) nova_free_value(&bound_vals[j]);
-    free(bound_vals);
-    free(bound_set);
+    if (bind_on_heap) {
+        free(bound_vals);
+        free(bound_set);
+    }
     nova_list_release(varargs);
     nova_dict_release(kwargs);
     return nova_val_none();
@@ -2436,7 +2583,75 @@ static const char* builtin_method_name(NovaValueKind k, const char* name, int le
 
 /* obj.m(args): obj 가 리스트 · 문자열 · dict · 숫자면 m(obj, args) 로 부른다 (push · sort 같은 건 원래 자리를 고친다).
    객체(instance)면 0 을 돌려서 원래 메서드 호출로 */
-static int try_builtin_method(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr, NovaValue* out) {
+/* obj.method(args) 빠른 길: 대상이 인스턴스이고 같은 이름의 속성이 없고 클래스에 메서드가 있을 때만.
+   바운드 메서드 값(힙 할당)을 만드는 대신 self 를 첫 인자로 붙여 함수를 바로 부른다.
+   계산 순서(대상 → 메서드 찾기 → 인자 → 호출)와 오류는 원래 길과 같다.
+   tv 는 이미 계산한 대상 값이고 소유권을 넘겨받는다.
+   그 밖의 경우는 tv 를 놓고 *handled = 0 으로 돌아가며 원래 길이 처리한다 */
+/* noinline: 버퍼가 try_builtin_method 프레임에 붙어 모든 호출의 스택을 키우지 않게 */
+static NOVA_NOINLINE NovaValue call_instance_method_direct(NovaEvaluator* eval, NovaEnv* env,
+                                             const NovaExpr* expr, NovaValue tv, int* handled) {
+    const NovaExpr* callee = expr->as.call.callee;
+    const char* mname = callee->as.prop.name_start;
+    int mlen = callee->as.prop.name_length;
+    *handled = 0;
+    if (tv.kind != VAL_INSTANCE || !tv.as.instance_val ||
+        instance_find_prop(tv.as.instance_val, mname, mlen) >= 0) {
+        nova_free_value(&tv);
+        return nova_val_none();
+    }
+    NovaInstance* inst = tv.as.instance_val;
+    const NovaClass* owner = inst->klass;
+    const NovaStmt* method_decl = class_find_method_owner(inst->klass, mname, mlen, &owner);
+    if (!method_decl) {
+        nova_free_value(&tv);
+        return nova_val_none();
+    }
+    *handled = 1;
+    NovaValue fn_val = nova_val_func(method_decl, owner && owner->closure ? owner->closure : eval->globals);
+
+    int argc = expr->as.call.arg_count;
+    int total = argc + 1;
+    NovaValue argv_buf[8];
+    const char* names_buf[8];
+    int lens_buf[8];
+    int on_heap = total > 8;
+    NovaValue* full_argv = on_heap ? (NovaValue*)calloc((size_t)total, sizeof(NovaValue)) : argv_buf;
+    const char** full_names = on_heap ? (const char**)calloc((size_t)total, sizeof(const char*)) : names_buf;
+    int* full_lens = on_heap ? (int*)calloc((size_t)total, sizeof(int)) : lens_buf;
+    NovaValue result = nova_val_none();
+    if (!full_argv || !full_names || !full_lens) {
+        runtime_error(eval, expr->line, "Out of memory evaluating arguments");
+        nova_free_value(&tv);
+        goto done;
+    }
+    full_argv[0] = tv; /* self (소유권을 넘긴다) */
+    full_names[0] = NULL;
+    full_lens[0] = 0;
+    int got = 1;
+    for (int i = 0; i < argc; i++) {
+        full_argv[i + 1] = eval_expr(eval, env, expr->as.call.args[i]);
+        got++;
+        full_names[i + 1] = expr->as.call.arg_names ? expr->as.call.arg_names[i] : NULL;
+        full_lens[i + 1] = expr->as.call.arg_name_lengths ? expr->as.call.arg_name_lengths[i] : 0;
+        if (eval->had_error) break;
+    }
+    if (!eval->had_error) {
+        result = call_value_checked(eval, fn_val, total, full_argv, full_argv,
+                                    full_names, full_lens, expr->line);
+    }
+    for (int i = 0; i < got; i++) nova_free_value(&full_argv[i]);
+done:
+    if (on_heap) {
+        free(full_argv);
+        free((void*)full_names);
+        free(full_lens);
+    }
+    nova_free_value(&fn_val);
+    return result;
+}
+
+static NOVA_NOINLINE int try_builtin_method(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr, NovaValue* out) {
     const NovaExpr* callee = expr->as.call.callee;
     const NovaExpr* target = callee->as.prop.target;
     if (target && target->kind == EXPR_SUPER) return 0; /* super().m(...) 는 원래 길로 */
@@ -2449,6 +2664,16 @@ static int try_builtin_method(NovaEvaluator* eval, NovaEnv* env, const NovaExpr*
     }
     int is_obj = (tv.kind == VAL_INSTANCE || tv.kind == VAL_CLASS);
     if (is_obj && pure) {
+        if (tv.kind == VAL_INSTANCE) {
+            /* 인스턴스 메서드는 바운드 메서드 값을 만들지 않고 바로 부른다 */
+            int handled = 0;
+            NovaValue r = call_instance_method_direct(eval, env, expr, tv, &handled);
+            if (handled) {
+                *out = r;
+                return 1;
+            }
+            return 0;
+        }
         nova_free_value(&tv);
         return 0;
     }
@@ -2751,18 +2976,10 @@ static NovaValue eval_call_with_expansions(NovaEvaluator* eval, NovaEnv* env,
     return result;
 }
 
-static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr) {
-    for (int i = 0; expr->as.call.arg_expansions && i < expr->as.call.arg_count; i++) {
-        if (expr->as.call.arg_expansions[i] != NOVA_ARG_NORMAL) {
-            return eval_call_with_expansions(eval, env, expr);
-        }
-    }
-
-    /* 메서드 문법: xs.push(1) · s.upper() · d.keys() */
-    if (expr->as.call.callee->kind == EXPR_GET_PROP) {
-        NovaValue r;
-        if (try_builtin_method(eval, env, expr, &r)) return r;
-    }
+/* 내장 함수 이름 비교 사슬. 따로 떼어 두면 사용자 함수 호출마다 eval_call 의 큰 스택 프레임을 쓰지 않아서
+   깊은 재귀에 쓸 스택이 늘어난다. 처리하면 *handled = 1 */
+static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr, int* handled) {
+    *handled = 1;
     /* Built-in: print(...) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 5 &&
@@ -4281,6 +4498,36 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
         return res;
     }
 
+    *handled = 0;
+    return nova_val_none();
+}
+
+static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr) {
+    for (int i = 0; expr->as.call.arg_expansions && i < expr->as.call.arg_count; i++) {
+        if (expr->as.call.arg_expansions[i] != NOVA_ARG_NORMAL) {
+            return eval_call_with_expansions(eval, env, expr);
+        }
+    }
+
+    /* 메서드 문법: xs.push(1) · s.upper() · d.keys() */
+    if (expr->as.call.callee->kind == EXPR_GET_PROP) {
+        NovaValue r;
+        if (try_builtin_method(eval, env, expr, &r)) return r;
+    }
+    /* 내장 함수 이름이 아니면 아래 이름 비교 사슬(40개)을 건너뛴다. 결과는 이름마다 한 번만 계산해 기억 */
+    if (expr->as.call.callee->kind == EXPR_VAR) {
+        NovaExpr* cv = expr->as.call.callee;
+        if (cv->as.ident.builtin_hint == 0) {
+            cv->as.ident.builtin_hint = is_call_chain_builtin(cv->as.ident.start, cv->as.ident.length) ? 1 : 2;
+        }
+        if (cv->as.ident.builtin_hint == 2) goto generic_call;
+    }
+    {
+        int builtin_handled = 0;
+        NovaValue builtin_result = eval_call_builtin(eval, env, expr, &builtin_handled);
+        if (builtin_handled) return builtin_result;
+    }
+generic_call:;
     NovaValue callee = eval_expr(eval, env, expr->as.call.callee);
     if (eval->had_error) {
         nova_free_value(&callee);
@@ -4288,9 +4535,11 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
     }
 
     int argc = expr->as.call.arg_count;
+    NovaValue args_buf[8]; /* 인자가 적으면 (거의 항상) 스택 배열 */
     NovaValue* args = NULL;
+    int args_on_heap = argc > 8;
     if (argc > 0) {
-        args = (NovaValue*)calloc((size_t)argc, sizeof(NovaValue));
+        args = args_on_heap ? (NovaValue*)calloc((size_t)argc, sizeof(NovaValue)) : args_buf;
         if (!args) {
             nova_free_value(&callee);
             runtime_error(eval, expr->line, "Out of memory evaluating arguments");
@@ -4302,14 +4551,15 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
                 for (int j = 0; j <= i; j++) {
                     nova_free_value(&args[j]);
                 }
-                free(args);
+                if (args_on_heap) free(args);
                 nova_free_value(&callee);
                 return nova_val_none();
             }
         }
     }
 
-    NovaValue result = nova_call_value_kw(eval, callee, argc, args,
+    /* 인자 값은 이 호출만 쓰는 임시 값이라 복사하지 않고 넘긴다 (steal) */
+    NovaValue result = call_value_checked(eval, callee, argc, args, args,
                                           expr->as.call.arg_names,
                                           expr->as.call.arg_name_lengths,
                                           expr->line);
@@ -4317,7 +4567,7 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
     for (int i = 0; i < argc; i++) {
         nova_free_value(&args[i]);
     }
-    free(args);
+    if (args_on_heap) free(args);
     nova_free_value(&callee);
     return result;
 }
@@ -4342,7 +4592,7 @@ static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
                 : nova_val_none();
         case EXPR_VAR: {
             NovaValue out;
-            if (!env_get_in_eval(eval, env, expr->as.ident.start, expr->as.ident.length, &out)) {
+            if (!env_get_var_cached(eval, env, (NovaExpr*)expr, &out)) {
                 runtime_errorf(eval, expr->line, "Undefined variable '%.*s'", expr->as.ident.length, expr->as.ident.start);
                 return nova_val_none();
             }
@@ -5603,11 +5853,13 @@ void nova_evaluator_init(NovaEvaluator* eval) {
     eval->rng_state = 0x9E3779B97F4A7C15ULL;
     eval->import_dir = NULL;
     eval->modules = NULL;
+    eval->env_cache = NULL;
     nova_stdlib_register(eval);
 }
 
 void nova_evaluator_free(NovaEvaluator* eval) {
     if (!eval) return;
+    env_cache_free(eval);
     if (eval->globals) {
         nova_env_clear_entries(eval->globals);
         nova_env_release(eval->globals);

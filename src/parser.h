@@ -49,6 +49,11 @@ struct NovaExpr {
         struct {
             const char* start;
             int length;
+            /* 실행하면서 채우는 기억(힌트): 이 이름을 지난번에 env 사슬의 몇 번째(cache_depth) env 의
+               몇 번 칸(cache_slot)에서 찾았는지. 쓸 때마다 이름이 맞는지 확인하므로 틀려도 느려질 뿐이다 */
+            int cache_depth;
+            int cache_slot;
+            int builtin_hint; /* 호출 대상 이름이 eval_call 의 내장 함수인지: 0 = 아직 모름, 1 = 내장, 2 = 아님 */
         } ident;
         struct {
             NovaExpr** items;

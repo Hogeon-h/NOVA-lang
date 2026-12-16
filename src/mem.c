@@ -1,3 +1,4 @@
+#define NOVA_MEM_NO_INLINE /* 여기서 공개 함수를 정의하므로 mem.h 의 인라인 매크로를 끈다 */
 #include "mem.h"
 #include <limits.h>
 #include <stdint.h>
@@ -416,11 +417,16 @@ void nova_env_clear_entries(NovaEnv* env) {
     env->count = 0;
     env->capacity = 0;
 
+    int borrowed = env->borrowed_names;
+    const NovaStmt* owner = env->names_owner;
+    env->borrowed_names = 0;
+    env->names_owner = NULL;
     for (int i = 0; i < count; i++) {
-        free(names[i]);
+        if (i >= borrowed) free(names[i]);
         nova_free_value(&values[i]);
     }
     free(names);
+    nova_func_decl_release(owner);
     for (int i = 0; i < env->const_count; i++) free(env->consts[i]);
     free(env->consts);
     env->consts = NULL;
@@ -484,6 +490,109 @@ void nova_env_try_break_cycle(NovaEnv* env) {
             nova_env_dispose(env);
         }
     }
+}
+
+int nova_env_push_owned(NovaEnv* env, const NovaStmt* owner, const char* name, int len, NovaValue value) {
+    if (!env || !name || len < 0) {
+        nova_free_value(&value);
+        return 0;
+    }
+    int idx = nova_env_find_name(env, name, len);
+    if (idx >= 0) { /* 같은 이름이 또 오면 덮어쓴다 (env_set_local 과 같음) */
+        nova_free_value(&env->values[idx]);
+        env->values[idx] = value;
+        return 1;
+    }
+    if (env->count >= env->capacity) {
+        int next_cap = 8;
+        if (env->capacity > 0) {
+            if (env->capacity > INT_MAX / 2) {
+                nova_free_value(&value);
+                return 0;
+            }
+            next_cap = env->capacity * 2;
+        }
+        char** next_names = (char**)realloc(env->names, sizeof(char*) * (size_t)next_cap);
+        if (!next_names) {
+            nova_free_value(&value);
+            return 0;
+        }
+        env->names = next_names;
+        int* next_name_lens = (int*)realloc(env->name_lens, sizeof(int) * (size_t)next_cap);
+        if (!next_name_lens) {
+            nova_free_value(&value);
+            return 0;
+        }
+        env->name_lens = next_name_lens;
+        NovaValue* next_vals = (NovaValue*)realloc(env->values, sizeof(NovaValue) * (size_t)next_cap);
+        if (!next_vals) {
+            nova_free_value(&value);
+            return 0;
+        }
+        env->values = next_vals;
+        env->capacity = next_cap;
+    }
+    /* 빌린 이름은 맨 앞에 연달아 있어야 한다 (해제할 때 앞의 borrowed_names 개만 건너뛴다) */
+    int borrow = owner && env->borrowed_names == env->count &&
+                 (env->names_owner == NULL || env->names_owner == owner);
+    char* stored;
+    if (borrow) {
+        stored = (char*)name;
+        if (!env->names_owner) {
+            nova_func_decl_retain(owner);
+            env->names_owner = owner;
+        }
+        env->borrowed_names++;
+    } else {
+        stored = nova_dup_n(name, len);
+        if (!stored) {
+            nova_free_value(&value);
+            return 0;
+        }
+    }
+    env->names[env->count] = stored;
+    env->name_lens[env->count] = len;
+    env->values[env->count] = value;
+    env->count++;
+    nova_env_index_add(env, env->count - 1);
+    return 1;
+}
+
+void nova_env_recycle(NovaEnv* env) {
+    if (!env || env->ref_count != 1 || env->is_evaluator_root) return;
+    NovaEnv* parent = env->parent;
+    env->parent = NULL;
+    int count = env->count;
+    int borrowed = env->borrowed_names;
+    const NovaStmt* owner = env->names_owner;
+    env->count = 0;
+    env->borrowed_names = 0;
+    env->names_owner = NULL;
+    nova_env_index_disable(env);
+    for (int i = 0; i < count; i++) {
+        if (i >= borrowed) free(env->names[i]);
+        env->names[i] = NULL;
+        nova_free_value(&env->values[i]);
+    }
+    for (int i = 0; i < env->const_count; i++) free(env->consts[i]);
+    free(env->consts);
+    env->consts = NULL;
+    env->const_count = 0;
+    for (int i = 0; i < env->global_count; i++) free(env->global_names[i]);
+    free(env->global_names);
+    free(env->global_name_lens);
+    env->global_names = NULL;
+    env->global_name_lens = NULL;
+    env->global_count = 0;
+    env->global_capacity = 0;
+    nova_func_decl_release(owner);
+    nova_env_release(parent);
+}
+
+void nova_env_reuse(NovaEnv* env, NovaEnv* parent) {
+    if (!env) return;
+    env->parent = nova_env_retain(parent);
+    env->ref_count = 1;
 }
 
 NovaEnv* nova_env_new(NovaEnv* parent) {

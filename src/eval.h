@@ -109,6 +109,10 @@ struct NovaEnv {
     int* global_name_lens;
     int global_count;
     int global_capacity;
+    /* 앞에서부터 borrowed_names 개의 이름은 names_owner(함수 선언 AST)의 매개변수 이름을 빌려 쓴다 (복사 · 해제 안 함).
+       names_owner 는 이 env 가 붙잡고 있어서 이름이 먼저 사라지지 않는다 */
+    int borrowed_names;
+    const NovaStmt* names_owner;
 };
 
 struct NovaEvaluator {
@@ -129,6 +133,7 @@ struct NovaEvaluator {
     unsigned long long rng_state; /* random() 상태. 같은 시드 → 같은 결과 (리플레이 · 멀티플레이) */
     const char* import_dir; /* import 기준 폴더 (NULL 이면 import 끔) */
     void* modules;          /* 불러온 import 파일 (중복 방지 · 해제용) */
+    void* env_cache;        /* 끝난 함수 호출의 env 를 다시 쓰려고 모아 둔다 (eval.c 내부용, nova_evaluator_free 가 해제) */
 };
 
 /* Evaluator lifecycle & execution */
