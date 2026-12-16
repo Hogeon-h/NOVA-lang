@@ -19,14 +19,9 @@
 static int find_global_index(const NovaEnv* globals, const char* name) {
     if (!globals || !name) return -1;
     size_t len = strlen(name);
-    for (int i = 0; i < globals->count; i++) {
-        if (globals->names[i] &&
-            strlen(globals->names[i]) == len &&
-            memcmp(globals->names[i], name, len) == 0) {
-            return i;
-        }
-    }
-    return -1;
+    if (len > INT_MAX) return -1;
+    /* 전역 이름 색인(이름이 많으면 해시)을 쓴다. 이름은 겹치지 않아서 결과는 줄 단위로 찾던 때와 같다 */
+    return nova_env_find_name(globals, name, (int)len);
 }
 
 static NovaValue make_number_val(double n) {
