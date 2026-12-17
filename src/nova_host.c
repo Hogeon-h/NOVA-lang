@@ -300,3 +300,92 @@ void nova_host_set_import_dir(NovaEvaluator* eval, const char* dir) {
     free((void*)eval->import_dir);
     eval->import_dir = dir ? nova_dup_n(dir, (int)strlen(dir)) : NULL;
 }
+
+/* ---- 손잡이로 부르기 (이름 찾기 한 번) ---- */
+struct NovaHostFunc {
+    char* name;
+    int len;
+    int slot; /* 전역 env 의 칸 번호 (이름이 맞는지 부를 때마다 확인) */
+};
+
+static int host_func_slot(const NovaEvaluator* eval, NovaHostFunc* fn) {
+    const NovaEnv* g = eval->globals;
+    if (!g) return -1;
+    int s = fn->slot;
+    if (s >= 0 && s < g->count && g->name_lens[s] == fn->len &&
+        memcmp(g->names[s], fn->name, (size_t)fn->len) == 0) {
+        return s;
+    }
+    s = nova_env_find_name(g, fn->name, fn->len);
+    fn->slot = s;
+    return s;
+}
+
+NovaHostFunc* nova_host_get_func(NovaEvaluator* eval, const char* func_name) {
+    if (!eval || !eval->globals || !func_name) return NULL;
+    size_t len = strlen(func_name);
+    if (len > INT_MAX) return NULL;
+    if (find_global_index(eval->globals, func_name) < 0) return NULL;
+    NovaHostFunc* fn = (NovaHostFunc*)calloc(1, sizeof(NovaHostFunc));
+    if (!fn) return NULL;
+    fn->name = nova_dup_n(func_name, (int)len);
+    if (!fn->name) {
+        free(fn);
+        return NULL;
+    }
+    fn->len = (int)len;
+    fn->slot = -1;
+    return fn;
+}
+
+void nova_host_func_free(NovaHostFunc* fn) {
+    if (!fn) return;
+    free(fn->name);
+    free(fn);
+}
+
+int nova_host_call_cached(NovaEvaluator* eval, NovaHostFunc* fn,
+                          int argc, const NovaValue* argv, NovaValue* out_result) {
+    if (!eval || !eval->globals || !fn || argc < 0) return 0;
+    eval->had_error = 0;
+    eval->caught_error = 0;
+    eval->steps = 0;
+    eval->aborted = 0;
+    int idx = host_func_slot(eval, fn);
+    if (idx < 0) return 0;
+    NovaValue fn_val = eval->globals->values[idx];
+    if (fn_val.kind != VAL_FUNC && fn_val.kind != VAL_NATIVE_FUNC &&
+        fn_val.kind != VAL_CLASS && fn_val.kind != VAL_BOUND_METHOD) {
+        return 0;
+    }
+    NovaValue res = nova_call_value_quick(eval, fn_val, argc, argv);
+    if (eval->had_error) {
+        nova_free_value(&res);
+        return 0;
+    }
+    if (out_result) *out_result = res;
+    else nova_free_value(&res);
+    return 1;
+}
+
+int nova_host_call_numbers(NovaEvaluator* eval, NovaHostFunc* fn,
+                           int argc, const double* args, double* out_number) {
+    if (argc < 0 || (argc > 0 && !args)) return 0;
+    NovaValue buf[8];
+    NovaValue* vals = NULL;
+    if (argc > 0) {
+        vals = argc > 8 ? (NovaValue*)calloc((size_t)argc, sizeof(NovaValue)) : buf;
+        if (!vals) return 0;
+        for (int i = 0; i < argc; i++) {
+            vals[i].kind = VAL_NUMBER; /* 숫자는 kind 와 값만 쓰인다 */
+            vals[i].as.number_val = args[i];
+        }
+    }
+    NovaValue res;
+    int ok = nova_host_call_cached(eval, fn, argc, vals, &res);
+    if (vals && vals != buf) free(vals);
+    if (!ok) return 0;
+    if (res.kind == VAL_NUMBER && out_number) *out_number = res.as.number_val;
+    nova_free_value(&res);
+    return 1;
+}

@@ -31,6 +31,18 @@ int nova_host_get_string(const NovaEvaluator* eval, const char* name, const char
 int nova_host_call_func(NovaEvaluator* eval, const char* func_name,
                         int argc, const NovaValue* argv, NovaValue* out_result);
 
+/* 매 프레임 부르는 함수용 (on_update 등): 이름 찾기를 한 번만 하고 손잡이(handle)로 부른다.
+   손잡이는 이름을 기억한다: 스크립트를 다시 읽어 함수가 바뀌어도 새 함수를 부른다.
+   evaluator 하나에 묶인다. 다 쓰면 nova_host_func_free (evaluator 보다 먼저 · 나중 상관없음) */
+typedef struct NovaHostFunc NovaHostFunc;
+NovaHostFunc* nova_host_get_func(NovaEvaluator* eval, const char* func_name); /* 없으면 NULL */
+int nova_host_call_cached(NovaEvaluator* eval, NovaHostFunc* fn,
+                          int argc, const NovaValue* argv, NovaValue* out_result);
+/* 숫자 인자 · 숫자 결과만 쓰는 호출 (값 만들기 · 바꾸기를 호스트가 안 해도 됨). 결과가 숫자가 아니면 *out 은 그대로 */
+int nova_host_call_numbers(NovaEvaluator* eval, NovaHostFunc* fn,
+                           int argc, const double* args, double* out_number);
+void nova_host_func_free(NovaHostFunc* fn);
+
 #ifdef __cplusplus
 }
 #endif
