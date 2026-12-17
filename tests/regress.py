@@ -165,6 +165,27 @@ t("assert", 'assert True\ntry:\n    assert 1 == 2, "math"\ncatch e:\n    print(e
 t("error_type_throw", 'try:\n    throw "bad"\ncatch e:\n    print(e, error_type(), error_code())', "bad ThrownError 2")
 t("error_type_runtime", 'try:\n    x = missing\ncatch e:\n    print(e, error_type(), error_code())', "Undefined variable 'missing' RuntimeError 1")
 t("error_type_assert", 'try:\n    assert False\ncatch:\n    print(error_type(), error_code())', "AssertionError 3")
+# --- 퍼징으로 찾은 문제 (전에는 멈춤 · 이중 해제 · 정의되지 않은 동작) ---
+t("parse_stray_catch_no_hang", 'catch:\n    pass\nprint("x")', None, "Parse error")
+t("parse_stray_keywords_no_hang", 'elif x:\nelse:\ncatch e:\nprint(1)', None, "Parse error")
+t("parse_chained_cmp_error", 'print(1 < 2 < )\nprint(1 < (2 <))', None, "Parse error", err_count=2)
+t("format_huge_width", 'print(f"{1:99999999999999999999d}")', None, "Bad format spec")
+t("format_huge_precision", 'print(f"{1:.99999999999999999999f}")', None, "Bad format spec")
+t("bitwise_huge_operand", 'try:\n    x = 1e300 & 1\ncatch e:\n    print(e)\ntry:\n    x = ~1e300\ncatch e:\n    print(e)\nprint(5 & 3, 5 | 3, ~0, 1 << 4)',
+  "Bitwise operand is too large\nBitwise operand is too large\n1 7 -1 16")
+t("slice_huge_indices", 'print([1, 2, 3][1e30:], [1, 2, 3][-1e30:2], [1, 2, 3][::1e30], [1, 2, 3][::-1e30])', "[] [1, 2] [1] [3]")
+t("range_huge_bounds", 'for i in range(1e30, 1e30 + 2):\n    print("x")\nfor i in range(-1e30):\n    print("y")\nprint(range(1e30, 1e30))', "[]")
+t("repeat_huge_count", 'try:\n    print("ab" * 1e30)\ncatch e:\n    print(e)', "String repetition count must be a non-negative integer")
+t("seed_huge", 'seed(1e80)\nseed(-1e80)\nprint("ok")', "ok")
+
+t("expr_nesting_ok", 'print(' + '(' * 150 + '1' + ')' * 150 + ', ' + '-' * 150 + '1, ' + ' + '.join(['1'] * 150) + ')', "1 1 150")
+t("expr_nesting_too_deep", 'print(' + '(' * 5000 + '1' + ')' * 5000 + ')', None, "Expression is nested too deeply", err_count=1)
+t("expr_chain_too_long", 'print(' + ' + '.join(['1'] * 5000) + ')', None, "Expression is nested too deeply")
+t("expr_unary_too_deep", 'print(' + 'not ' * 5000 + 'True)', None, "Expression is nested too deeply")
+t("fstring_nesting_too_deep", 'x = 1\nprint(f"{' + '(' * 400 + 'x' + ')' * 400 + '}")', None, "Expression is nested too deeply")
+t("elif_chain_limit", 'x = 5\nif x == 0:\n    print(0)\n' + ''.join(f'elif x == {i}:\n    print({i})\n' for i in range(1, 1200)), None, "Too many elif branches")
+t("elif_chain_ok", 'x = 950\nif x == 0:\n    print(0)\n' + ''.join(f'elif x == {i}:\n    print({i})\n' for i in range(1, 990)), "950")
+
 fails = 0
 for name, code, expect, err, args, err_count in T:
     p = os.path.join(TMP, f"{name}.nova")

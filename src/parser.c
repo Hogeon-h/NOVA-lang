@@ -1,4 +1,5 @@
 #include "parser.h"
+#include "nova_atomic.h"
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -510,6 +511,60 @@ static NovaExpr* parse_tuple_rest(NovaParser* parser, NovaExpr* first);
 static NovaTokenType peek_next_type(NovaParser* parser);
 static NovaStmt* parse_indented_block(NovaParser* parser);
 
+/* 식 깊이 제한: 괄호 · 단항 연산 · 이어진 이항 연산 · 호출/인덱스 하나마다 1 씩 센다.
+   파서와 실행기는 식 트리를 재귀로 따라가서, 제한이 없으면 아주 깊은 식이 C 스택을 넘쳐 프로그램이 죽는다 */
+#ifndef NOVA_MAX_EXPR_DEPTH
+#define NOVA_MAX_EXPR_DEPTH 200
+#endif
+
+static int expr_depth_enter(NovaParser* parser) {
+    if (++parser->expr_depth > NOVA_MAX_EXPR_DEPTH) {
+        error_at(parser, &parser->current, "Expression is nested too deeply");
+        return 0;
+    }
+    return 1;
+}
+
+static NovaExpr* parse_lambda_expr_body(NovaParser* parser);
+static NovaExpr* parse_ternary_body(NovaParser* parser);
+static NovaExpr* parse_or_body(NovaParser* parser);
+static NovaExpr* parse_and_body(NovaParser* parser);
+static NovaExpr* parse_term_body(NovaParser* parser);
+static NovaExpr* parse_factor_body(NovaParser* parser);
+static NovaExpr* parse_unary_body(NovaParser* parser);
+static NovaExpr* parse_power_body(NovaParser* parser);
+static NovaExpr* parse_call_body(NovaParser* parser);
+static NovaExpr* parse_bin_level_body(NovaParser* parser, NovaExpr* (*next)(NovaParser*),
+                                      NovaTokenType a, NovaTokenType b);
+
+/* 각 단계는 끝날 때 깊이를 들어올 때 값으로 되돌린다 (어느 길로 돌아가든) */
+#define NOVA_DEPTH_WRAP(name, enter)                                  \
+    static NovaExpr* name(NovaParser* parser) {                       \
+        int saved_depth = parser->expr_depth;                         \
+        NovaExpr* e = NULL;                                           \
+        if (!(enter) || expr_depth_enter(parser)) e = name##_body(parser); \
+        parser->expr_depth = saved_depth;                             \
+        return e;                                                     \
+    }
+NOVA_DEPTH_WRAP(parse_lambda_expr, 1)
+NOVA_DEPTH_WRAP(parse_ternary, 1)
+NOVA_DEPTH_WRAP(parse_or, 0)
+NOVA_DEPTH_WRAP(parse_and, 0)
+NOVA_DEPTH_WRAP(parse_term, 0)
+NOVA_DEPTH_WRAP(parse_factor, 0)
+NOVA_DEPTH_WRAP(parse_unary, 0)
+NOVA_DEPTH_WRAP(parse_power, 0)
+NOVA_DEPTH_WRAP(parse_call, 0)
+#undef NOVA_DEPTH_WRAP
+
+static NovaExpr* parse_bin_level(NovaParser* parser, NovaExpr* (*next)(NovaParser*),
+                                 NovaTokenType a, NovaTokenType b) {
+    int saved_depth = parser->expr_depth;
+    NovaExpr* e = parse_bin_level_body(parser, next, a, b);
+    parser->expr_depth = saved_depth;
+    return e;
+}
+
 static NovaExpr* parse_expr(NovaParser* parser) {
     if (match_tok(parser, TOK_LAMBDA)) {
         return parse_lambda_expr(parser);
@@ -517,7 +572,7 @@ static NovaExpr* parse_expr(NovaParser* parser) {
     return parse_ternary(parser);
 }
 
-static NovaExpr* parse_lambda_expr(NovaParser* parser) {
+static NovaExpr* parse_lambda_expr_body(NovaParser* parser) {
     int line = parser->previous.line;
     NovaExpr* expr = new_expr(EXPR_LAMBDA, line);
     if (!expr) {
@@ -552,7 +607,7 @@ static NovaExpr* parse_lambda_expr(NovaParser* parser) {
     return expr;
 }
 
-static NovaExpr* parse_ternary(NovaParser* parser) {
+static NovaExpr* parse_ternary_body(NovaParser* parser) {
     NovaExpr* then_expr = parse_or(parser);
     if (!then_expr || parser->had_error) {
         free_expr(then_expr);
@@ -603,7 +658,7 @@ static NovaExpr* parse_ternary(NovaParser* parser) {
     return then_expr;
 }
 
-static NovaExpr* parse_or(NovaParser* parser) {
+static NovaExpr* parse_or_body(NovaParser* parser) {
     NovaExpr* expr = parse_and(parser);
     if (!expr) return NULL;
     while (match_tok(parser, TOK_OR)) {
@@ -624,11 +679,15 @@ static NovaExpr* parse_or(NovaParser* parser) {
         bin->as.binary.left = expr;
         bin->as.binary.right = right;
         expr = bin;
+        if (!expr_depth_enter(parser)) {
+            free_expr(expr);
+            return NULL;
+        }
     }
     return expr;
 }
 
-static NovaExpr* parse_and(NovaParser* parser) {
+static NovaExpr* parse_and_body(NovaParser* parser) {
     NovaExpr* expr = parse_comparison(parser);
     if (!expr) return NULL;
     while (match_tok(parser, TOK_AND)) {
@@ -649,6 +708,10 @@ static NovaExpr* parse_and(NovaParser* parser) {
         bin->as.binary.left = expr;
         bin->as.binary.right = right;
         expr = bin;
+        if (!expr_depth_enter(parser)) {
+            free_expr(expr);
+            return NULL;
+        }
     }
     return expr;
 }
@@ -682,7 +745,7 @@ static NovaExpr* parse_comparison(NovaParser* parser) {
                 for (int i = 0; i < count; i++) free_expr(operands[i]);
                 free(operands);
                 free(ops);
-                free_expr(first);
+                if (count == 0) free_expr(first); /* count > 0 이면 operands[0] 이 first 라서 위에서 이미 해제됨 */
                 return NULL;
             }
         } else {
@@ -694,7 +757,7 @@ static NovaExpr* parse_comparison(NovaParser* parser) {
             for (int i = 0; i < count; i++) free_expr(operands[i]);
             free(operands);
             free(ops);
-            free_expr(first);
+            if (count == 0) free_expr(first); /* count > 0 이면 operands[0] 이 first 라서 위에서 이미 해제됨 */
             return NULL;
         }
 
@@ -812,8 +875,8 @@ static NovaExpr* parse_comparison(NovaParser* parser) {
 }
 
 /* 비트 연산 (Python 순서: | < & < << >> < + -). ^ 는 NOVA 에서 거듭제곱이라 xor 는 xor() */
-static NovaExpr* parse_bin_level(NovaParser* parser, NovaExpr* (*next)(NovaParser*),
-                                 NovaTokenType a, NovaTokenType b) {
+static NovaExpr* parse_bin_level_body(NovaParser* parser, NovaExpr* (*next)(NovaParser*),
+                                      NovaTokenType a, NovaTokenType b) {
     NovaExpr* expr = next(parser);
     if (!expr) return NULL;
     while (check(parser, a) || (b != TOK_ERROR && check(parser, b))) {
@@ -836,6 +899,10 @@ static NovaExpr* parse_bin_level(NovaParser* parser, NovaExpr* (*next)(NovaParse
         bin->as.binary.left = expr;
         bin->as.binary.right = right;
         expr = bin;
+        if (!expr_depth_enter(parser)) {
+            free_expr(expr);
+            return NULL;
+        }
     }
     return expr;
 }
@@ -843,7 +910,7 @@ static NovaExpr* parse_shift(NovaParser* parser) { return parse_bin_level(parser
 static NovaExpr* parse_bitand(NovaParser* parser) { return parse_bin_level(parser, parse_shift, TOK_AMP, TOK_ERROR); }
 static NovaExpr* parse_bitor(NovaParser* parser) { return parse_bin_level(parser, parse_bitand, TOK_PIPE, TOK_ERROR); }
 
-static NovaExpr* parse_term(NovaParser* parser) {
+static NovaExpr* parse_term_body(NovaParser* parser) {
     NovaExpr* expr = parse_factor(parser);
     if (!expr) return NULL;
     while (check(parser, TOK_PLUS) || check(parser, TOK_MINUS)) {
@@ -866,11 +933,15 @@ static NovaExpr* parse_term(NovaParser* parser) {
         bin->as.binary.left = expr;
         bin->as.binary.right = right;
         expr = bin;
+        if (!expr_depth_enter(parser)) {
+            free_expr(expr);
+            return NULL;
+        }
     }
     return expr;
 }
 
-static NovaExpr* parse_factor(NovaParser* parser) {
+static NovaExpr* parse_factor_body(NovaParser* parser) {
     NovaExpr* expr = parse_unary(parser);
     if (!expr) return NULL;
     while (check(parser, TOK_STAR) || check(parser, TOK_SLASH) ||
@@ -894,15 +965,20 @@ static NovaExpr* parse_factor(NovaParser* parser) {
         bin->as.binary.left = expr;
         bin->as.binary.right = right;
         expr = bin;
+        if (!expr_depth_enter(parser)) {
+            free_expr(expr);
+            return NULL;
+        }
     }
     return expr;
 }
 
-static NovaExpr* parse_unary(NovaParser* parser) {
+static NovaExpr* parse_unary_body(NovaParser* parser) {
     if (check(parser, TOK_NOT) || check(parser, TOK_MINUS) || check(parser, TOK_PLUS) || check(parser, TOK_TILDE)) {
         NovaTokenType op = parser->current.type;
         int line = parser->current.line;
         advance_tok(parser);
+        if (!expr_depth_enter(parser)) return NULL;
         NovaExpr* right = parse_unary(parser);
         if (!right) {
             return NULL;
@@ -920,11 +996,15 @@ static NovaExpr* parse_unary(NovaParser* parser) {
     return parse_power(parser);
 }
 
-static NovaExpr* parse_power(NovaParser* parser) {
+static NovaExpr* parse_power_body(NovaParser* parser) {
     NovaExpr* expr = parse_call(parser);
     if (!expr) return NULL;
     if (match_tok(parser, TOK_CARET)) {
         int line = parser->previous.line;
+        if (!expr_depth_enter(parser)) {
+            free_expr(expr);
+            return NULL;
+        }
         NovaExpr* right = parse_power(parser);
         if (!right) {
             free_expr(expr);
@@ -945,7 +1025,7 @@ static NovaExpr* parse_power(NovaParser* parser) {
     return expr;
 }
 
-static NovaExpr* parse_call(NovaParser* parser) {
+static NovaExpr* parse_call_body(NovaParser* parser) {
     NovaExpr* expr = parse_primary(parser);
     if (!expr) return NULL;
     for (;;) {
@@ -1097,6 +1177,11 @@ static NovaExpr* parse_call(NovaParser* parser) {
         } else {
             break;
         }
+        /* a.b.c · f()() · x[0][0] 처럼 이어질 때마다 식 트리가 한 단계 깊어진다 */
+        if (!expr_depth_enter(parser)) {
+            free_expr(expr);
+            return NULL;
+        }
     }
     return expr;
 }
@@ -1117,6 +1202,7 @@ static NovaExpr* parse_sub_expr(NovaParser* parent, const char* text, int len, i
     lx.line = line;
     NovaParser sub;
     nova_parser_init(&sub, &lx);
+    sub.expr_depth = parent->expr_depth; /* f-string 안의 식도 바깥 깊이에 이어서 센다 */
     NovaExpr* e = sub.had_error ? NULL : parse_expr(&sub);
     if (e && !sub.had_error && sub.current.type != TOK_EOF && sub.current.type != TOK_NEWLINE) {
         error_at(&sub, &sub.current, "Unexpected text in f-string expression");
@@ -1543,7 +1629,13 @@ static NovaStmt* parse_indented_block(NovaParser* parser) {
     return block;
 }
 
-static NovaStmt* parse_if_stmt(NovaParser* parser) {
+/* elif 는 if 안의 if 로 이어 붙여서, 아주 긴 사슬은 실행 · 해제할 때 재귀가 깊어진다 */
+#ifndef NOVA_MAX_ELIF_CHAIN
+#define NOVA_MAX_ELIF_CHAIN 1000
+#endif
+
+/* if 문 하나를 (조건, 몸체)까지 읽는다. elif · else 는 부르는 쪽이 붙인다 */
+static NovaStmt* parse_if_head(NovaParser* parser) {
     int line = parser->previous.line;
     NovaStmt* stmt = new_stmt(STMT_IF, line);
     if (!stmt) {
@@ -1565,27 +1657,44 @@ static NovaStmt* parse_if_stmt(NovaParser* parser) {
         nova_free_stmt(stmt);
         return NULL;
     }
+    return stmt;
+}
 
-    if (match_tok(parser, TOK_ELIF)) {
-        stmt->as.if_stmt.else_branch = parse_if_stmt(parser);
-        if (!stmt->as.if_stmt.else_branch || parser->had_error) {
-            nova_free_stmt(stmt);
+/* elif 는 else 자리에 든 if 로 만든다. 재귀 대신 반복으로 이어 붙여 elif 가 많아도 C 스택을 안 쓴다 */
+static NovaStmt* parse_if_stmt(NovaParser* parser) {
+    NovaStmt* head = parse_if_head(parser);
+    if (!head) return NULL;
+    NovaStmt* tail = head;
+    int elif_count = 0;
+    while (match_tok(parser, TOK_ELIF)) {
+        if (elif_count >= NOVA_MAX_ELIF_CHAIN) {
+            error_at(parser, &parser->previous, "Too many elif branches in one if statement");
+            nova_free_stmt(head);
             return NULL;
         }
-    } else if (match_tok(parser, TOK_ELSE)) {
+        elif_count++;
+        NovaStmt* next = parse_if_head(parser);
+        if (!next || parser->had_error) {
+            nova_free_stmt(next);
+            nova_free_stmt(head);
+            return NULL;
+        }
+        tail->as.if_stmt.else_branch = next;
+        tail = next;
+    }
+    if (match_tok(parser, TOK_ELSE)) {
         consume(parser, TOK_COLON, "Expected ':' after else");
         if (parser->had_error) {
-            nova_free_stmt(stmt);
+            nova_free_stmt(head);
             return NULL;
         }
-        stmt->as.if_stmt.else_branch = parse_indented_block(parser);
-        if (!stmt->as.if_stmt.else_branch || parser->had_error) {
-            nova_free_stmt(stmt);
+        tail->as.if_stmt.else_branch = parse_indented_block(parser);
+        if (!tail->as.if_stmt.else_branch || parser->had_error) {
+            nova_free_stmt(head);
             return NULL;
         }
     }
-
-    return stmt;
+    return head;
 }
 
 static NovaStmt* parse_while_stmt(NovaParser* parser) {
@@ -2497,6 +2606,10 @@ NovaProgram nova_parse_program(NovaParser* parser) {
             }
             continue;
         }
+        /* 오류 복구가 토큰을 하나도 못 넘기면 같은 자리에서 영원히 돈다 (예: 줄 맨 앞의 떠도는 catch).
+           시작 토큰을 기억해 두고, 복구 뒤에도 그대로면 한 토큰 넘긴다 */
+        const char* stmt_start = parser->current.start;
+        NovaTokenType stmt_start_type = parser->current.type;
         NovaStmt* stmt = parse_statement(parser);
         if (parser->had_error) {
             parser->had_error_total = 1;
@@ -2505,6 +2618,10 @@ NovaProgram nova_parse_program(NovaParser* parser) {
                 synchronize_stmt(parser);
             }
             if (check(parser, TOK_DEDENT)) advance_tok(parser);
+            if (parser->current.start == stmt_start && parser->current.type == stmt_start_type &&
+                !check(parser, TOK_EOF)) {
+                advance_tok(parser);
+            }
             parser->had_error = 0;
             parser->panic_mode = 0;
             continue;
@@ -2808,7 +2925,7 @@ void nova_print_program(const NovaProgram* program, int indent) {
 }
 
 void nova_retain_expr(NovaExpr* expr) {
-    if (expr) expr->ref_count++;
+    if (expr) NOVA_RC_INC(&expr->ref_count);
 }
 
 void nova_free_expr(NovaExpr* expr) {
@@ -2817,8 +2934,7 @@ void nova_free_expr(NovaExpr* expr) {
 
 static void free_expr(NovaExpr* expr) {
     if (!expr) return;
-    expr->ref_count--;
-    if (expr->ref_count > 0) {
+    if (NOVA_RC_DEC(&expr->ref_count) > 0) {
         return; /* 아직 lambda 값이 들고 있음 */
     }
     switch (expr->kind) {
@@ -2943,8 +3059,7 @@ static void free_expr(NovaExpr* expr) {
 
 void nova_free_stmt(NovaStmt* stmt) {
     if (!stmt) return;
-    stmt->ref_count--;
-    if (stmt->ref_count > 0) {
+    if (NOVA_RC_DEC(&stmt->ref_count) > 0) {
         return;
     }
     switch (stmt->kind) {
@@ -2983,11 +3098,26 @@ void nova_free_stmt(NovaStmt* stmt) {
         case STMT_RETURN:
             free_expr(stmt->as.return_value);
             break;
-        case STMT_IF:
+        case STMT_IF: {
+            /* elif 사슬은 반복으로 푼다 (재귀하면 elif 수만큼 C 스택을 쓴다).
+               다음 elif 를 다른 곳이 아직 붙잡고 있으면 거기서 멈춘다 */
+            NovaStmt* next = stmt->as.if_stmt.else_branch;
             free_expr(stmt->as.if_stmt.condition);
             nova_free_stmt(stmt->as.if_stmt.then_branch);
-            nova_free_stmt(stmt->as.if_stmt.else_branch);
+            while (next && next->kind == STMT_IF) {
+                if (NOVA_RC_DEC(&next->ref_count) > 0) {
+                    next = NULL;
+                    break;
+                }
+                NovaStmt* after = next->as.if_stmt.else_branch;
+                free_expr(next->as.if_stmt.condition);
+                nova_free_stmt(next->as.if_stmt.then_branch);
+                free(next);
+                next = after;
+            }
+            nova_free_stmt(next);
             break;
+        }
         case STMT_WHILE:
             free_expr(stmt->as.while_stmt.condition);
             nova_free_stmt(stmt->as.while_stmt.body);

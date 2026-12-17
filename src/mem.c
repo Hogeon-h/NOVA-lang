@@ -1,5 +1,6 @@
 #define NOVA_MEM_NO_INLINE /* 여기서 공개 함수를 정의하므로 mem.h 의 인라인 매크로를 끈다 */
 #include "mem.h"
+#include "nova_atomic.h"
 #include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -103,7 +104,7 @@ NovaValue nova_val_list_take(NovaList* list) {
 void nova_func_decl_retain(const NovaStmt* decl) {
     if (!decl) return;
     if (decl->kind == STMT_FUNC_DEF) {
-        ((NovaStmt*)decl)->ref_count++;
+        NOVA_RC_INC(&((NovaStmt*)decl)->ref_count);
     } else if (((const NovaExpr*)decl)->kind == EXPR_LAMBDA) {
         nova_retain_expr((NovaExpr*)decl);
     }
@@ -532,6 +533,12 @@ int nova_env_push_owned(NovaEnv* env, const NovaStmt* owner, const char* name, i
         env->values = next_vals;
         env->capacity = next_cap;
     }
+    /* 재사용한 빈 env 가 다른 함수의 선언을 붙잡고 있으면 놓는다 (nova_env_recycle 참고) */
+    if (env->count == 0 && owner && env->names_owner && env->names_owner != owner) {
+        const NovaStmt* old_owner = env->names_owner;
+        env->names_owner = NULL;
+        nova_func_decl_release(old_owner);
+    }
     /* 빌린 이름은 맨 앞에 연달아 있어야 한다 (해제할 때 앞의 borrowed_names 개만 건너뛴다) */
     int borrow = owner && env->borrowed_names == env->count &&
                  (env->names_owner == NULL || env->names_owner == owner);
@@ -564,10 +571,11 @@ void nova_env_recycle(NovaEnv* env) {
     env->parent = NULL;
     int count = env->count;
     int borrowed = env->borrowed_names;
-    const NovaStmt* owner = env->names_owner;
+    /* names_owner(함수 선언)는 놓지 않고 그대로 둔다: 같은 함수를 다시 부를 때(재귀 · 반복 호출)
+       이 env 를 또 쓰면 선언을 다시 붙잡고 놓는 일(원자적 연산 두 번)을 건너뛸 수 있다.
+       다른 함수가 이 env 를 쓰면 nova_env_push_owned 가, env 를 버릴 때는 nova_env_clear_entries 가 놓는다 */
     env->count = 0;
     env->borrowed_names = 0;
-    env->names_owner = NULL;
     nova_env_index_disable(env);
     for (int i = 0; i < count; i++) {
         if (i >= borrowed) free(env->names[i]);
@@ -585,7 +593,6 @@ void nova_env_recycle(NovaEnv* env) {
     env->global_name_lens = NULL;
     env->global_count = 0;
     env->global_capacity = 0;
-    nova_func_decl_release(owner);
     nova_env_release(parent);
 }
 

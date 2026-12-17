@@ -7,6 +7,9 @@
 extern "C" {
 #endif
 
+/* 스레드 규칙: 파싱한 프로그램(NovaProgram) 하나는 여러 스레드의 평가기가 동시에 실행해도 된다.
+   평가기(NovaEvaluator)와 그 값(NovaValue), userdata 는 한 번에 한 스레드만 쓴다 */
+
 /* 엔진 컨텍스트(World, Scene, EntityManager 등) 연결 */
 void nova_host_set_userdata(NovaEvaluator* eval, void* user_data);
 void* nova_host_get_userdata(const NovaEvaluator* eval);

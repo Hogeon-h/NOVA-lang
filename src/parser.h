@@ -68,6 +68,7 @@ struct NovaExpr {
             NovaExpr* target;
             const char* name_start;
             int name_length;
+            int prop_hint; /* 실행 중 기억: 지난번 찾은 속성 칸 번호 + 1 (0 = 모름). 이름을 확인하고 쓰므로 틀려도 느려질 뿐 */
         } prop;
         struct {
             NovaTokenType op;
@@ -207,6 +208,7 @@ struct NovaStmt {
             int name_length;
             NovaTokenType op; /* TOK_ASSIGN, TOK_PLUS_EQ, TOK_MINUS_EQ, TOK_STAR_EQ, TOK_SLASH_EQ, TOK_DSLASH_EQ, TOK_PERCENT_EQ */
             NovaExpr* value;
+            int prop_hint;    /* 위 prop.prop_hint 와 같은 기억 */
         } prop_assign;
         struct {
             const char** names;
@@ -307,6 +309,8 @@ typedef struct {
     const char* cur_self;
     int cur_self_len;
     int next_is_method;
+    /* 식이 얼마나 깊게 겹쳤는지 (괄호 · 단항 · 이어진 연산). 너무 깊으면 스택이 넘치기 전에 파싱 오류로 막는다 */
+    int expr_depth;
 } NovaParser;
 
 void nova_parser_init(NovaParser* parser, NovaLexer* lexer);
