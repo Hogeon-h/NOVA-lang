@@ -5446,6 +5446,34 @@ static NOVA_NOINLINE NovaExecResult exec_assign(NovaEvaluator* eval, NovaEnv* en
 
 /* 재귀 경로에 자주 오는 문장(블록 · if · return · 식 · while)만 여기서 처리해서 C 스택 프레임을 작게 유지한다.
    나머지는 큰 exec_stmt_slow 로 (그 함수는 지역 변수가 많아 프레임이 1KB 넘음) */
+/* if / elif / else: elif 는 else 자리에 든 if 라서 그대로 재귀하면 elif 가 많을 때
+   C 스택을 elif 수만큼 쓴다 (최적화 없는 MSVC 빌드는 1000 개 근처에서 넘침). 그래서 elif 는 반복으로 따라간다.
+   elif 하나는 예전처럼 문장 하나로 세고 줄 번호도 옮긴다 */
+static NovaExecResult exec_if_chain(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt) {
+    for (;;) {
+        NovaValue cond = eval_expr(eval, env, stmt->as.if_stmt.condition);
+        int branch_true = is_truthy(cond);
+        nova_free_value(&cond);
+        if (eval->had_error) return exec_normal(nova_val_none());
+        if (branch_true) {
+            return exec_stmt(eval, env, stmt->as.if_stmt.then_branch);
+        }
+        const NovaStmt* next = stmt->as.if_stmt.else_branch;
+        if (!next) return exec_normal(nova_val_none());
+        if (next->kind != STMT_IF) return exec_stmt(eval, env, next);
+        eval->current_line = next->line;
+        if (eval->max_steps > 0 && ++eval->steps > eval->max_steps) {
+            if (!eval->aborted) {
+                eval->aborted = 1;
+                runtime_error(eval, next->line, "Step limit exceeded (possible infinite loop)");
+            }
+            eval->had_error = 1;
+            return exec_normal(nova_val_none());
+        }
+        stmt = next;
+    }
+}
+
 static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt) {
     if (!stmt || eval->had_error) {
         return exec_normal(nova_val_none());
@@ -5474,19 +5502,8 @@ static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStm
                                 : nova_val_none();
             return exec_return(ret);
         }
-        case STMT_IF: {
-            NovaValue cond = eval_expr(eval, env, stmt->as.if_stmt.condition);
-            int branch_true = is_truthy(cond);
-            nova_free_value(&cond);
-            if (eval->had_error) return exec_normal(nova_val_none());
-            if (branch_true) {
-                return exec_stmt(eval, env, stmt->as.if_stmt.then_branch);
-            }
-            if (stmt->as.if_stmt.else_branch) {
-                return exec_stmt(eval, env, stmt->as.if_stmt.else_branch);
-            }
-            return exec_normal(nova_val_none());
-        }
+        case STMT_IF:
+            return exec_if_chain(eval, env, stmt);
         case STMT_BLOCK: {
             for (int i = 0; i < stmt->as.block.count; i++) {
                 if (eval->had_error) break;
@@ -5811,19 +5828,8 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
             return exec_return(ret);
         }
 
-        case STMT_IF: {
-            NovaValue cond = eval_expr(eval, env, stmt->as.if_stmt.condition);
-            int branch_true = is_truthy(cond);
-            nova_free_value(&cond);
-
-            if (branch_true) {
-                return exec_stmt(eval, env, stmt->as.if_stmt.then_branch);
-            }
-            if (stmt->as.if_stmt.else_branch) {
-                return exec_stmt(eval, env, stmt->as.if_stmt.else_branch);
-            }
-            return exec_normal(nova_val_none());
-        }
+        case STMT_IF:
+            return exec_if_chain(eval, env, stmt);
 
         case STMT_WHILE: {
             for (;;) {

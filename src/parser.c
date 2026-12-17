@@ -1634,13 +1634,8 @@ static NovaStmt* parse_indented_block(NovaParser* parser) {
 #define NOVA_MAX_ELIF_CHAIN 1000
 #endif
 
-static NovaStmt* parse_if_chain(NovaParser* parser, int elif_count);
-
-static NovaStmt* parse_if_stmt(NovaParser* parser) {
-    return parse_if_chain(parser, 0);
-}
-
-static NovaStmt* parse_if_chain(NovaParser* parser, int elif_count) {
+/* if 문 하나를 (조건, 몸체)까지 읽는다. elif · else 는 부르는 쪽이 붙인다 */
+static NovaStmt* parse_if_head(NovaParser* parser) {
     int line = parser->previous.line;
     NovaStmt* stmt = new_stmt(STMT_IF, line);
     if (!stmt) {
@@ -1662,32 +1657,44 @@ static NovaStmt* parse_if_chain(NovaParser* parser, int elif_count) {
         nova_free_stmt(stmt);
         return NULL;
     }
+    return stmt;
+}
 
-    if (match_tok(parser, TOK_ELIF)) {
+/* elif 는 else 자리에 든 if 로 만든다. 재귀 대신 반복으로 이어 붙여 elif 가 많아도 C 스택을 안 쓴다 */
+static NovaStmt* parse_if_stmt(NovaParser* parser) {
+    NovaStmt* head = parse_if_head(parser);
+    if (!head) return NULL;
+    NovaStmt* tail = head;
+    int elif_count = 0;
+    while (match_tok(parser, TOK_ELIF)) {
         if (elif_count >= NOVA_MAX_ELIF_CHAIN) {
             error_at(parser, &parser->previous, "Too many elif branches in one if statement");
-            nova_free_stmt(stmt);
+            nova_free_stmt(head);
             return NULL;
         }
-        stmt->as.if_stmt.else_branch = parse_if_chain(parser, elif_count + 1);
-        if (!stmt->as.if_stmt.else_branch || parser->had_error) {
-            nova_free_stmt(stmt);
+        elif_count++;
+        NovaStmt* next = parse_if_head(parser);
+        if (!next || parser->had_error) {
+            nova_free_stmt(next);
+            nova_free_stmt(head);
             return NULL;
         }
-    } else if (match_tok(parser, TOK_ELSE)) {
+        tail->as.if_stmt.else_branch = next;
+        tail = next;
+    }
+    if (match_tok(parser, TOK_ELSE)) {
         consume(parser, TOK_COLON, "Expected ':' after else");
         if (parser->had_error) {
-            nova_free_stmt(stmt);
+            nova_free_stmt(head);
             return NULL;
         }
-        stmt->as.if_stmt.else_branch = parse_indented_block(parser);
-        if (!stmt->as.if_stmt.else_branch || parser->had_error) {
-            nova_free_stmt(stmt);
+        tail->as.if_stmt.else_branch = parse_indented_block(parser);
+        if (!tail->as.if_stmt.else_branch || parser->had_error) {
+            nova_free_stmt(head);
             return NULL;
         }
     }
-
-    return stmt;
+    return head;
 }
 
 static NovaStmt* parse_while_stmt(NovaParser* parser) {
@@ -3091,11 +3098,26 @@ void nova_free_stmt(NovaStmt* stmt) {
         case STMT_RETURN:
             free_expr(stmt->as.return_value);
             break;
-        case STMT_IF:
+        case STMT_IF: {
+            /* elif 사슬은 반복으로 푼다 (재귀하면 elif 수만큼 C 스택을 쓴다).
+               다음 elif 를 다른 곳이 아직 붙잡고 있으면 거기서 멈춘다 */
+            NovaStmt* next = stmt->as.if_stmt.else_branch;
             free_expr(stmt->as.if_stmt.condition);
             nova_free_stmt(stmt->as.if_stmt.then_branch);
-            nova_free_stmt(stmt->as.if_stmt.else_branch);
+            while (next && next->kind == STMT_IF) {
+                if (NOVA_RC_DEC(&next->ref_count) > 0) {
+                    next = NULL;
+                    break;
+                }
+                NovaStmt* after = next->as.if_stmt.else_branch;
+                free_expr(next->as.if_stmt.condition);
+                nova_free_stmt(next->as.if_stmt.then_branch);
+                free(next);
+                next = after;
+            }
+            nova_free_stmt(next);
             break;
+        }
         case STMT_WHILE:
             free_expr(stmt->as.while_stmt.condition);
             nova_free_stmt(stmt->as.while_stmt.body);

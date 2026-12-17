@@ -374,7 +374,7 @@ These profile percentages are directional: `gprof` samples at 10 ms resolution a
 
 - A stray block keyword such as `catch:` at the top level no longer makes the parser loop forever
 - Fixed a double free when a chained comparison like `1 < 2 <` fails to parse
-- Very deeply nested expressions now stop with `Expression is nested too deeply` instead of overflowing the C stack (limit 200 levels, `-DNOVA_MAX_EXPR_DEPTH=...`); an `if` takes at most 1000 `elif` branches
+- Very deeply nested expressions now stop with `Expression is nested too deeply` instead of overflowing the C stack (limit 200 levels, `-DNOVA_MAX_EXPR_DEPTH=...`); an `if` takes at most 1000 `elif` branches, and `elif` chains are parsed, run and freed without recursion so they fit small stacks such as unoptimised MSVC builds
 - Huge numbers no longer cause undefined behaviour when converted to integers: bitwise operators raise `Bitwise operand is too large`, and ranges, indexes, slices, string repetition, `%x` formatting and `seed()` clamp safely; huge format widths raise `Bad format spec`
 - One parsed `NovaProgram` can now be run by evaluators on several threads at once (atomic AST reference counts); `make thread-test` runs this under ThreadSanitizer
 - 17 new regression cases (168 total) under ASan/UBSan/LSan
