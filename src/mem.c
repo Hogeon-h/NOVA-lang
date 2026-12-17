@@ -335,6 +335,7 @@ static uint32_t nova_env_hash_name(const char* name, int len) {
 }
 
 static void nova_env_index_disable(NovaEnv* env) {
+    if (!env->name_index) return;
     free(env->name_index);
     env->name_index = NULL;
     env->name_index_capacity = 0;
@@ -683,17 +684,21 @@ void nova_env_recycle(NovaEnv* env) {
         env->names[i] = NULL;
         nova_free_value(&env->values[i]);
     }
-    for (int i = 0; i < env->const_count; i++) free(env->consts[i]);
-    free(env->consts);
-    env->consts = NULL;
-    env->const_count = 0;
-    for (int i = 0; i < env->global_count; i++) free(env->global_names[i]);
-    free(env->global_names);
-    free(env->global_name_lens);
-    env->global_names = NULL;
-    env->global_name_lens = NULL;
-    env->global_count = 0;
-    env->global_capacity = 0;
+    if (env->consts) { /* 함수 호출마다 오는 길이라 없는 것은 free 도 부르지 않는다 */
+        for (int i = 0; i < env->const_count; i++) free(env->consts[i]);
+        free(env->consts);
+        env->consts = NULL;
+        env->const_count = 0;
+    }
+    if (env->global_names || env->global_name_lens) {
+        for (int i = 0; i < env->global_count; i++) free(env->global_names[i]);
+        free(env->global_names);
+        free(env->global_name_lens);
+        env->global_names = NULL;
+        env->global_name_lens = NULL;
+        env->global_count = 0;
+        env->global_capacity = 0;
+    }
     nova_env_release(parent);
 }
 

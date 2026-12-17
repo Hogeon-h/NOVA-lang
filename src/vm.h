@@ -71,10 +71,16 @@ typedef enum {
     OP_ASSIGN_NAME,  /* ptr(STMT_ASSIGN)          : 값을 꺼내 원래 대입 규칙대로 (const · global · += 포함) */
     OP_RANGE_NEXT_NAME, /* temp ptr(STMT_FOR) exit */
     OP_ITER_NEXT_NAME,  /* iter ptr(STMT_FOR) exit */
-    OP_HALT          /* 반복문 하나만 컴파일했을 때의 끝 */
+    OP_HALT,         /* 반복문 하나만 컴파일했을 때의 끝 */
+    OP_INDEX_SET,    /* ptr(STMT_INDEX_ASSIGN)    : 대상 · 인덱스 · 값을 꺼내 원래 규칙대로 (CoW 포함) */
+    OP_PROP_SET,     /* ptr(STMT_PROP_ASSIGN)     */
+    OP_GETPROP,      /* slot ptr(EXPR_GET_PROP)   : 변수.속성 (slot -1 = 이름) */
+    OP_METHOD_CHECK, /* slot ptr(EXPR_CALL) fallback : 변수.메서드(...) 를 바로 부를 수 있으면 [표시, self] 를 쌓음 */
+    OP_CALL_METHOD,  /* argc line                 */
+    OP_INDEX_L       /* slot ki i line            : 지역[상수 · 지역] 을 복사 없이 (ki: 1 지역, 2 숫자, 3 문자열) */
 } NovaOp;
 
-enum { VM_K_STACK = 0, VM_K_LOCAL = 1, VM_K_CONST = 2 };
+enum { VM_K_STACK = 0, VM_K_LOCAL = 1, VM_K_CONST = 2, VM_K_STR = 3 };
 
 typedef struct {
     int32_t* code;
@@ -485,7 +491,39 @@ static void vm_expr(VmCompiler* k, const NovaExpr* e) {
             if (k->ok) k->c->code[to_end] = k->c->code_len;
             return;
         }
-        case EXPR_INDEX:
+        case EXPR_INDEX: {
+            const NovaExpr* t = e->as.index.target;
+            const NovaExpr* ix = e->as.index.index;
+            int tslot = (t && t->kind == EXPR_VAR) ? vm_find_slot(k->c, t->as.ident.start, t->as.ident.length) : -1;
+            int ki = 0, iv = 0;
+            if (tslot >= 0 && ix) {
+                if (ix->kind == EXPR_LITERAL_STRING) {
+                    NovaChunk* c = k->c;
+                    NovaValue v = string_unescape_val(ix->as.string_val.start, ix->as.string_val.length);
+                    if (v.kind == VAL_STRING &&
+                        vm_grow((void**)&c->strs, &c->str_cap, c->str_count + 1, sizeof(NovaValue))) {
+                        c->strs[c->str_count] = v;
+                        ki = VM_K_STR;
+                        iv = c->str_count++;
+                    } else {
+                        nova_free_value(&v);
+                        k->ok = 0;
+                        return;
+                    }
+                } else if (!vm_direct_operand(k, ix, &ki, &iv)) {
+                    ki = 0;
+                }
+            }
+            if (ki) {
+                vm_emit(k, OP_INDEX_L);
+                vm_emit(k, tslot);
+                vm_emit(k, ki);
+                vm_emit(k, iv);
+                vm_emit(k, e->line);
+                vm_stack(k, 1);
+                return;
+            }
+        }
             vm_expr(k, e->as.index.target);
             vm_expr(k, e->as.index.index);
             vm_emit(k, OP_INDEX);
@@ -501,8 +539,44 @@ static void vm_expr(VmCompiler* k, const NovaExpr* e) {
             vm_stack(k, 1 - n);
             return;
         }
+        case EXPR_GET_PROP: {
+            const NovaExpr* t = e->as.prop.target;
+            if (t && t->kind == EXPR_VAR) {
+                vm_emit(k, OP_GETPROP);
+                vm_emit(k, vm_find_slot(k->c, t->as.ident.start, t->as.ident.length));
+                vm_emit(k, vm_ptr(k, e));
+                vm_stack(k, 1);
+                return;
+            }
+            vm_fallback_expr(k, e);
+            return;
+        }
         case EXPR_CALL: {
             const NovaExpr* callee = e->as.call.callee;
+            /* 변수.메서드(인자): 인스턴스의 메서드면 바로, 아니면 (리스트 · 문자열 메서드 등) 원래 실행기로 */
+            if (callee && callee->kind == EXPR_GET_PROP && callee->as.prop.target &&
+                callee->as.prop.target->kind == EXPR_VAR && vm_plain_call(e)) {
+                const NovaExpr* t = callee->as.prop.target;
+                int base_depth = k->depth;
+                int n = e->as.call.arg_count;
+                vm_emit(k, OP_METHOD_CHECK);
+                vm_emit(k, vm_find_slot(k->c, t->as.ident.start, t->as.ident.length));
+                vm_emit(k, vm_ptr(k, e));
+                int to_fallback = vm_emit(k, 0);
+                vm_stack(k, 2);
+                for (int i = 0; i < n; i++) vm_expr(k, e->as.call.args[i]);
+                vm_emit(k, OP_CALL_METHOD);
+                vm_emit(k, n);
+                vm_emit(k, e->line);
+                vm_stack(k, -(n + 2) + 1);
+                vm_emit(k, OP_JUMP);
+                int to_end = vm_emit(k, 0);
+                if (k->ok) k->c->code[to_fallback] = k->c->code_len;
+                k->depth = base_depth;
+                vm_fallback_expr(k, e);
+                if (k->ok) k->c->code[to_end] = k->c->code_len;
+                return;
+            }
             /* 내장 함수 (print · len · push …) 와 메서드 호출은 원래 실행기의 빠른 길이 따로 있다 */
             if (callee && callee->kind == EXPR_VAR && vm_plain_call(e) &&
                 !is_call_chain_builtin(callee->as.ident.start, callee->as.ident.length)) {
@@ -750,6 +824,23 @@ static void vm_stmt(VmCompiler* k, const NovaStmt* s) {
             vm_emit(k, iter);
             return;
         }
+        case STMT_INDEX_ASSIGN:
+            vm_step(k, s);
+            vm_expr(k, s->as.index_assign.target);
+            vm_expr(k, s->as.index_assign.index);
+            vm_expr(k, s->as.index_assign.value);
+            vm_emit(k, OP_INDEX_SET);
+            vm_emit(k, vm_ptr(k, s));
+            vm_stack(k, -3);
+            return;
+        case STMT_PROP_ASSIGN:
+            vm_step(k, s);
+            vm_expr(k, s->as.prop_assign.target);
+            vm_expr(k, s->as.prop_assign.value);
+            vm_emit(k, OP_PROP_SET);
+            vm_emit(k, vm_ptr(k, s));
+            vm_stack(k, -2);
+            return;
         case STMT_BREAK:
         case STMT_CONTINUE:
             if (k->loop_count == 0) break; /* 반복문 밖: 원래 실행기가 흐름을 돌려준다 */
@@ -830,6 +921,7 @@ static NovaChunk* vm_compile_loop(const NovaStmt* loop) {
 static NovaChunk* vm_chunk_for(const NovaStmt* decl) {
 #ifdef NOVA_NO_VM
     (void)decl;
+    (void)vm_compile;
     return NULL;
 #else
     void** slot = (void**)&((NovaStmt*)decl)->as.func_def.vm_chunk;
@@ -1137,7 +1229,7 @@ static NovaExecResult vm_run(NovaEvaluator* eval, NovaEnv* env, const NovaChunk*
     for (int i = 0; i < c->iters; i++) iters[i].value = nova_val_none();
 
 #ifdef VM_THREADED
-    static void* const vm_labels[] = {&&L_OP_STEP, &&L_OP_NUM, &&L_OP_STR, &&L_OP_TRUE, &&L_OP_FALSE, &&L_OP_NONE, &&L_OP_LOAD_LOCAL, &&L_OP_LOAD_NAME, &&L_OP_STORE_LOCAL, &&L_OP_COMPOUND, &&L_OP_POP, &&L_OP_BINARY, &&L_OP_UNARY, &&L_OP_JUMP, &&L_OP_JUMP_IF_FALSE, &&L_OP_AND, &&L_OP_OR, &&L_OP_RETURN, &&L_OP_RETURN_NONE, &&L_OP_EVAL, &&L_OP_EXEC, &&L_OP_CALL, &&L_OP_INDEX, &&L_OP_LIST, &&L_OP_RANGE_PREP, &&L_OP_RANGE_NEXT, &&L_OP_ITER_PREP, &&L_OP_ITER_NEXT, &&L_OP_ITER_END, &&L_OP_BINF, &&L_OP_CMPJ, &&L_OP_BINF_LL, &&L_OP_BINF_LK, &&L_OP_BINF_SK, &&L_OP_BINF_SS, &&L_OP_CMPJ_LL, &&L_OP_CMPJ_LK, &&L_OP_CMPJT_LL, &&L_OP_CMPJT_LK, &&L_OP_STEP2, &&L_OP_ASSIGN_NAME, &&L_OP_RANGE_NEXT_NAME, &&L_OP_ITER_NEXT_NAME, &&L_OP_HALT, &&L_BAD};
+    static void* const vm_labels[] = {&&L_OP_STEP, &&L_OP_NUM, &&L_OP_STR, &&L_OP_TRUE, &&L_OP_FALSE, &&L_OP_NONE, &&L_OP_LOAD_LOCAL, &&L_OP_LOAD_NAME, &&L_OP_STORE_LOCAL, &&L_OP_COMPOUND, &&L_OP_POP, &&L_OP_BINARY, &&L_OP_UNARY, &&L_OP_JUMP, &&L_OP_JUMP_IF_FALSE, &&L_OP_AND, &&L_OP_OR, &&L_OP_RETURN, &&L_OP_RETURN_NONE, &&L_OP_EVAL, &&L_OP_EXEC, &&L_OP_CALL, &&L_OP_INDEX, &&L_OP_LIST, &&L_OP_RANGE_PREP, &&L_OP_RANGE_NEXT, &&L_OP_ITER_PREP, &&L_OP_ITER_NEXT, &&L_OP_ITER_END, &&L_OP_BINF, &&L_OP_CMPJ, &&L_OP_BINF_LL, &&L_OP_BINF_LK, &&L_OP_BINF_SK, &&L_OP_BINF_SS, &&L_OP_CMPJ_LL, &&L_OP_CMPJ_LK, &&L_OP_CMPJT_LL, &&L_OP_CMPJT_LK, &&L_OP_STEP2, &&L_OP_ASSIGN_NAME, &&L_OP_RANGE_NEXT_NAME, &&L_OP_ITER_NEXT_NAME, &&L_OP_HALT, &&L_OP_INDEX_SET, &&L_OP_PROP_SET, &&L_OP_GETPROP, &&L_OP_METHOD_CHECK, &&L_OP_CALL_METHOD, &&L_OP_INDEX_L, &&L_BAD};
 #endif
     int sp = 0;
     int pc = 0;
@@ -1342,6 +1434,155 @@ static NovaExecResult vm_run(NovaEvaluator* eval, NovaEnv* env, const NovaChunk*
                 env_set_local_take(target, fs->as.for_stmt.var_start, fs->as.for_stmt.var_length,
                                    &elem, (int*)&fs->as.for_stmt.slot_hint);
                 pc += 4;
+                VM_NEXT;
+            }
+            VM_CASE(OP_INDEX_SET): {
+                NovaValue rhs = stack[--sp];
+                NovaValue idx = stack[--sp];
+                NovaValue target = stack[--sp];
+                index_assign_computed(eval, env, (const NovaStmt*)c->ptrs[code[pc + 1]], target, idx, rhs);
+                pc += 2;
+                if (eval->had_error) goto fail;
+                VM_NEXT;
+            }
+            VM_CASE(OP_PROP_SET): {
+                NovaValue rhs = stack[--sp];
+                NovaValue target = stack[--sp];
+                prop_assign_computed(eval, (const NovaStmt*)c->ptrs[code[pc + 1]], target, rhs);
+                pc += 2;
+                if (eval->had_error) goto fail;
+                VM_NEXT;
+            }
+            VM_CASE(OP_GETPROP): {
+                int slot = code[pc + 1];
+                NovaExpr* pe = (NovaExpr*)c->ptrs[code[pc + 2]];
+                const NovaValue* tv = slot >= 0 ? (env->name_lens[slot] >= 0 ? &env->values[slot] : NULL)
+                                                : env_lookup_var_cached(eval, env, pe->as.prop.target);
+                if (tv && tv->kind == VAL_INSTANCE && tv->as.instance_val) {
+                    NovaInstance* inst = tv->as.instance_val;
+                    int idx = instance_find_prop_hinted(inst, pe->as.prop.name_start, pe->as.prop.name_length,
+                                                        &pe->as.prop.prop_hint);
+                    if (idx >= 0) {
+                        stack[sp++] = nova_clone_value(inst->prop_values[idx]);
+                        pc += 3;
+                        VM_NEXT;
+                    }
+                }
+                /* 그 밖 (메서드 · 클래스 · dict · 오류): 원래 실행기 (대상은 변수라 다시 읽어도 같다) */
+                stack[sp++] = eval_get_prop_expr(eval, env, pe);
+                pc += 3;
+                if (eval->had_error) goto fail;
+                VM_NEXT;
+            }
+            VM_CASE(OP_METHOD_CHECK): {
+                int slot = code[pc + 1];
+                const NovaExpr* call = (const NovaExpr*)c->ptrs[code[pc + 2]];
+                const NovaExpr* callee = call->as.call.callee;
+                const NovaValue* tv = slot >= 0 ? (env->name_lens[slot] >= 0 ? &env->values[slot] : NULL)
+                                                : env_lookup_var_cached(eval, env, callee->as.prop.target);
+                if (tv && tv->kind == VAL_INSTANCE && tv->as.instance_val &&
+                    instance_find_prop(tv->as.instance_val, callee->as.prop.name_start, callee->as.prop.name_length) < 0) {
+                    const NovaClass* owner = tv->as.instance_val->klass;
+                    const NovaStmt* m = class_find_method_owner(tv->as.instance_val->klass, callee->as.prop.name_start,
+                                                                callee->as.prop.name_length, &owner);
+                    if (m) {
+                        /* 표시: None 값에 메서드 선언 · 클로저를 실어 둔다 (빌린 것, 해제 안 함).
+                           self 를 붙잡고 있어서 객체 → 클래스 → 선언이 살아 있다 (call_instance_method_direct 와 같음) */
+                        NovaValue mark = nova_val_none();
+                        mark.as.func_val.decl = m;
+                        mark.as.func_val.closure = owner && owner->closure ? owner->closure : eval->globals;
+                        stack[sp++] = mark;
+                        stack[sp++] = nova_clone_value(*tv);
+                        pc += 4;
+                        VM_NEXT;
+                    }
+                }
+                pc = code[pc + 3];
+                VM_NEXT;
+            }
+            VM_CASE(OP_CALL_METHOD): {
+                int argc = code[pc + 1];
+                int line = code[pc + 2];
+                NovaValue* args = &stack[sp - argc - 1]; /* self + 인자 */
+                NovaValue mark = stack[sp - argc - 2];
+                NovaValue keep_self = nova_clone_value(args[0]);
+                NovaValue fn_val;
+                memset(&fn_val, 0, sizeof fn_val);
+                fn_val.kind = VAL_FUNC;
+                fn_val.as.func_val.decl = mark.as.func_val.decl;
+                fn_val.as.func_val.closure = mark.as.func_val.closure;
+                NovaValue r;
+                if (!vm_fast_call(eval, fn_val, argc + 1, args, line, &r)) {
+                    r = call_value_checked(eval, fn_val, argc + 1, args, args, NULL, NULL, line);
+                }
+                for (int i = 0; i <= argc; i++) nova_free_value(&args[i]);
+                nova_free_value(&keep_self);
+                sp -= argc + 2;
+                stack[sp++] = r;
+                pc += 3;
+                if (eval->had_error) goto fail;
+                VM_NEXT;
+            }
+            VM_CASE(OP_INDEX_L): {
+                int slot = code[pc + 1];
+                int ki = code[pc + 2], iv = code[pc + 3], line = code[pc + 4];
+                if (env->name_lens[slot] < 0) {
+                    /* 숨은 칸: 이름으로 읽은 값으로 (드묾) */
+                    const NovaValue* tv = vm_load_slot(eval, env, slot, c->slot_exprs[slot]);
+                    if (!tv) {
+                        vm_undefined_at(eval, c, slot, line);
+                        goto fail;
+                    }
+                    NovaValue tcopy = nova_clone_value(*tv);
+                    NovaValue key = ki == VM_K_STR ? c->strs[iv]
+                                  : ki == VM_K_CONST ? nova_val_number(c->nums[iv]) : nova_val_none();
+                    if (ki == VM_K_LOCAL) {
+                        const NovaValue* kv = vm_load_slot(eval, env, iv, c->slot_exprs[iv]);
+                        if (!kv) {
+                            nova_free_value(&tcopy);
+                            vm_undefined_at(eval, c, iv, line);
+                            goto fail;
+                        }
+                        key = *kv;
+                    }
+                    stack[sp++] = index_get_value(eval, &tcopy, key, line);
+                    nova_free_value(&tcopy);
+                    pc += 5;
+                    if (eval->had_error) goto fail;
+                    VM_NEXT;
+                }
+                const NovaValue* tv = &env->values[slot];
+                NovaValue key;
+                if (ki == VM_K_STR) key = c->strs[iv];
+                else if (ki == VM_K_CONST) key = nova_val_number(c->nums[iv]);
+                else {
+                    const NovaValue* kv = vm_load_slot(eval, env, iv, c->slot_exprs[iv]);
+                    if (!kv) {
+                        vm_undefined_at(eval, c, iv, line);
+                        goto fail;
+                    }
+                    key = *kv;
+                }
+                if (tv->kind == VAL_LIST && key.kind == VAL_NUMBER && tv->as.list_val && tv->as.list_val->ref_count > 0) {
+                    long at = 0;
+                    if (!resolve_index(tv->as.list_val->count, key.as.number_val, &at)) {
+                        runtime_error(eval, line, "List index out of range");
+                        goto fail;
+                    }
+                    stack[sp++] = nova_clone_value(tv->as.list_val->items[at]);
+                } else if (tv->kind == VAL_DICT && tv->as.dict_val) {
+                    NovaValue* hit = nova_dict_get(tv->as.dict_val, key);
+                    if (hit) {
+                        stack[sp++] = nova_clone_value(*hit);
+                    } else {
+                        stack[sp++] = index_get_value(eval, tv, key, line); /* 오류 메시지 */
+                        if (eval->had_error) goto fail;
+                    }
+                } else {
+                    stack[sp++] = index_get_value(eval, tv, key, line);
+                    if (eval->had_error) goto fail;
+                }
+                pc += 5;
                 VM_NEXT;
             }
             VM_CASE(OP_HALT):
@@ -1764,6 +2005,7 @@ cleanup_buffers:
 static int vm_try_loop(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt, NovaExecResult* out) {
 #ifdef NOVA_NO_VM
     (void)eval; (void)env; (void)stmt; (void)out;
+    (void)vm_compile_loop;
     return 0;
 #else
     if (stmt->kind == STMT_FOR && stmt->as.for_stmt.more_count != 0) return 0;

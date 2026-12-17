@@ -5356,6 +5356,117 @@ static NOVA_NOINLINE NovaExecResult exec_for_lazy_range(NovaEvaluator* eval, Nov
 }
 
 /* 변수 대입 (x = ... / x += ...). 반복문 안에서 가장 자주 오는 문장이라 exec_stmt 가 큰 exec_stmt_slow 를 거치지 않고 바로 부른다 */
+/* 인덱스 대입의 나머지 (대상 · 인덱스 · 값은 계산됨, 셋 다 가져간다). 원래 실행기와 바이트코드가 같이 쓴다 */
+static NOVA_NOINLINE void index_assign_computed(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt,
+                                                NovaValue target, NovaValue idx_val, NovaValue rhs) {
+
+    if (target.kind == VAL_DICT && target.as.dict_val) {
+        /* d[k] = v · d[k] += v */
+        const NovaExpr* t_expr = stmt->as.index_assign.target;
+        if (!nova_dict_key_ok(idx_val)) {
+            runtime_error(eval, stmt->line, "Dict keys must be strings, numbers, True/False or None");
+        } else if (cow_prepare_target(eval, env, t_expr, &target, stmt->line)) {
+            NovaDict* d = target.as.dict_val;
+            if (stmt->as.index_assign.op == TOK_ASSIGN) {
+                if (!nova_dict_set(d, idx_val, rhs)) runtime_error(eval, stmt->line, "Out of memory in dict");
+            } else {
+                NovaValue* cur = nova_dict_get(d, idx_val);
+                if (!cur) {
+                    runtime_error(eval, stmt->line, "Key not found in dict (compound assignment)");
+                } else {
+                    NovaValue next_item = nova_val_none();
+                    if (eval_numeric_compound(eval, stmt->as.index_assign.op, *cur, rhs, stmt->line, &next_item)) {
+                        nova_free_value(cur);
+                        *cur = next_item;
+                    } else {
+                        nova_free_value(&next_item);
+                    }
+                }
+            }
+        }
+    } else if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
+        runtime_error(eval, stmt->line, "Index assignment requires a list or dict");
+    } else if (idx_val.kind != VAL_NUMBER) {
+        runtime_error(eval, stmt->line, "List index must be a number");
+    } else {
+        long idx = 0;
+        if (!resolve_index(target.as.list_val->count, idx_val.as.number_val, &idx)) {
+            runtime_error(eval, stmt->line, "List index out of range");
+        } else {
+            const NovaExpr* t_expr = stmt->as.index_assign.target;
+            if (!cow_prepare_target(eval, env, t_expr, &target, stmt->line)) {
+                    nova_free_value(&rhs);
+                    nova_free_value(&idx_val);
+                    nova_free_value(&target);
+                    return;
+            }
+
+            NovaList* list = target.as.list_val;
+            if (stmt->as.index_assign.op == TOK_ASSIGN) {
+                NovaValue next_item = nova_clone_value(rhs);
+                nova_free_value(&list->items[idx]);
+                list->items[idx] = next_item;
+            } else {
+                NovaValue next_item = nova_val_none();
+                if (eval_numeric_compound(eval, stmt->as.index_assign.op,
+                                          list->items[idx], rhs, stmt->line, &next_item)) {
+                    nova_free_value(&list->items[idx]);
+                    list->items[idx] = next_item;
+                } else {
+                    nova_free_value(&next_item);
+                }
+            }
+        }
+    }
+
+    nova_free_value(&rhs);
+    nova_free_value(&idx_val);
+    nova_free_value(&target);
+}
+
+/* 속성 대입의 나머지 (대상 · 값은 계산됨, 가져간다) */
+static NOVA_NOINLINE void prop_assign_computed(NovaEvaluator* eval, const NovaStmt* stmt,
+                                               NovaValue target, NovaValue rhs) {
+
+    if (target.kind != VAL_INSTANCE || !target.as.instance_val) {
+        runtime_error(eval, stmt->line, "Property assignment requires an instance");
+    } else {
+        NovaInstance* inst = target.as.instance_val;
+        int idx = instance_find_prop_hinted(inst, stmt->as.prop_assign.name_start,
+                                            stmt->as.prop_assign.name_length,
+                                            &((NovaStmt*)stmt)->as.prop_assign.prop_hint);
+        if (stmt->as.prop_assign.op == TOK_ASSIGN) {
+            /* rhs 는 이 문장만 들고 있으니 복사하지 않고 그대로 넘긴다 */
+            instance_set_prop_take_at(eval, inst, idx, stmt->as.prop_assign.name_start,
+                                      stmt->as.prop_assign.name_length, rhs, stmt->line);
+            rhs = nova_val_none();
+        } else {
+            if (idx < 0) {
+                runtime_error(eval, stmt->line, "Cannot compound-assign to undefined property");
+            } else {
+                NovaValue cur = inst->prop_values[idx];
+                NovaValue combined = nova_val_none();
+                if (stmt->as.prop_assign.op == TOK_PLUS_EQ &&
+                    cur.kind == VAL_STRING && rhs.kind == VAL_STRING) {
+                    combined = string_concat_val(cur.as.string_val.chars, cur.as.string_val.length,
+                                                 rhs.as.string_val.chars, rhs.as.string_val.length);
+                } else {
+                    eval_numeric_compound(eval, stmt->as.prop_assign.op, cur, rhs,
+                                          stmt->line, &combined);
+                }
+                if (!eval->had_error) {
+                    instance_set_prop(eval, inst, stmt->as.prop_assign.name_start,
+                                      stmt->as.prop_assign.name_length, combined, stmt->line);
+                }
+                nova_free_value(&combined);
+            }
+        }
+    }
+
+    nova_free_value(&rhs);
+    nova_free_value(&target);
+}
+
 /* 대입의 나머지 (값은 계산됨, 가져간다). 원래 실행기와 바이트코드가 같이 쓴다 */
 static NOVA_NOINLINE void assign_computed(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt, NovaValue rhs) {
 
@@ -5719,69 +5830,7 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
                 nova_free_value(&target);
                 return exec_normal(nova_val_none());
             }
-
-            if (target.kind == VAL_DICT && target.as.dict_val) {
-                /* d[k] = v · d[k] += v */
-                const NovaExpr* t_expr = stmt->as.index_assign.target;
-                if (!nova_dict_key_ok(idx_val)) {
-                    runtime_error(eval, stmt->line, "Dict keys must be strings, numbers, True/False or None");
-                } else if (cow_prepare_target(eval, env, t_expr, &target, stmt->line)) {
-                    NovaDict* d = target.as.dict_val;
-                    if (stmt->as.index_assign.op == TOK_ASSIGN) {
-                        if (!nova_dict_set(d, idx_val, rhs)) runtime_error(eval, stmt->line, "Out of memory in dict");
-                    } else {
-                        NovaValue* cur = nova_dict_get(d, idx_val);
-                        if (!cur) {
-                            runtime_error(eval, stmt->line, "Key not found in dict (compound assignment)");
-                        } else {
-                            NovaValue next_item = nova_val_none();
-                            if (eval_numeric_compound(eval, stmt->as.index_assign.op, *cur, rhs, stmt->line, &next_item)) {
-                                nova_free_value(cur);
-                                *cur = next_item;
-                            } else {
-                                nova_free_value(&next_item);
-                            }
-                        }
-                    }
-                }
-            } else if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
-                runtime_error(eval, stmt->line, "Index assignment requires a list or dict");
-            } else if (idx_val.kind != VAL_NUMBER) {
-                runtime_error(eval, stmt->line, "List index must be a number");
-            } else {
-                long idx = 0;
-                if (!resolve_index(target.as.list_val->count, idx_val.as.number_val, &idx)) {
-                    runtime_error(eval, stmt->line, "List index out of range");
-                } else {
-                    const NovaExpr* t_expr = stmt->as.index_assign.target;
-                    if (!cow_prepare_target(eval, env, t_expr, &target, stmt->line)) {
-                            nova_free_value(&rhs);
-                            nova_free_value(&idx_val);
-                            nova_free_value(&target);
-                            return exec_normal(nova_val_none());
-                    }
-
-                    NovaList* list = target.as.list_val;
-                    if (stmt->as.index_assign.op == TOK_ASSIGN) {
-                        NovaValue next_item = nova_clone_value(rhs);
-                        nova_free_value(&list->items[idx]);
-                        list->items[idx] = next_item;
-                    } else {
-                        NovaValue next_item = nova_val_none();
-                        if (eval_numeric_compound(eval, stmt->as.index_assign.op,
-                                                  list->items[idx], rhs, stmt->line, &next_item)) {
-                            nova_free_value(&list->items[idx]);
-                            list->items[idx] = next_item;
-                        } else {
-                            nova_free_value(&next_item);
-                        }
-                    }
-                }
-            }
-
-            nova_free_value(&rhs);
-            nova_free_value(&idx_val);
-            nova_free_value(&target);
+            index_assign_computed(eval, env, stmt, target, idx_val, rhs);
             return exec_normal(nova_val_none());
         }
 
@@ -5797,44 +5846,7 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
                 nova_free_value(&target);
                 return exec_normal(nova_val_none());
             }
-
-            if (target.kind != VAL_INSTANCE || !target.as.instance_val) {
-                runtime_error(eval, stmt->line, "Property assignment requires an instance");
-            } else {
-                NovaInstance* inst = target.as.instance_val;
-                int idx = instance_find_prop_hinted(inst, stmt->as.prop_assign.name_start,
-                                                    stmt->as.prop_assign.name_length,
-                                                    &((NovaStmt*)stmt)->as.prop_assign.prop_hint);
-                if (stmt->as.prop_assign.op == TOK_ASSIGN) {
-                    /* rhs 는 이 문장만 들고 있으니 복사하지 않고 그대로 넘긴다 */
-                    instance_set_prop_take_at(eval, inst, idx, stmt->as.prop_assign.name_start,
-                                              stmt->as.prop_assign.name_length, rhs, stmt->line);
-                    rhs = nova_val_none();
-                } else {
-                    if (idx < 0) {
-                        runtime_error(eval, stmt->line, "Cannot compound-assign to undefined property");
-                    } else {
-                        NovaValue cur = inst->prop_values[idx];
-                        NovaValue combined = nova_val_none();
-                        if (stmt->as.prop_assign.op == TOK_PLUS_EQ &&
-                            cur.kind == VAL_STRING && rhs.kind == VAL_STRING) {
-                            combined = string_concat_val(cur.as.string_val.chars, cur.as.string_val.length,
-                                                         rhs.as.string_val.chars, rhs.as.string_val.length);
-                        } else {
-                            eval_numeric_compound(eval, stmt->as.prop_assign.op, cur, rhs,
-                                                  stmt->line, &combined);
-                        }
-                        if (!eval->had_error) {
-                            instance_set_prop(eval, inst, stmt->as.prop_assign.name_start,
-                                              stmt->as.prop_assign.name_length, combined, stmt->line);
-                        }
-                        nova_free_value(&combined);
-                    }
-                }
-            }
-
-            nova_free_value(&rhs);
-            nova_free_value(&target);
+            prop_assign_computed(eval, stmt, target, rhs);
             return exec_normal(nova_val_none());
         }
 
