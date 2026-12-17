@@ -78,7 +78,8 @@ typedef enum {
     OP_METHOD_CHECK, /* slot ptr(EXPR_CALL) fallback : 변수.메서드(...) 를 바로 부를 수 있으면 [표시, self] 를 쌓음 */
     OP_CALL_METHOD,  /* argc line                 */
     OP_INDEX_L,      /* slot ki i line            : 지역[상수 · 지역] 을 복사 없이 (ki: 1 지역, 2 숫자, 3 문자열) */
-    OP_INDEX_SET_L   /* slot ki i ptr(stmt)       : 지역[상수 · 지역] = 값 (CoW 는 원래처럼) */
+    OP_INDEX_SET_L,  /* slot ki i ptr(stmt)       : 지역[상수 · 지역] = 값 (CoW 는 원래처럼) */
+    OP_CHECK_LOCAL   /* slot line                 : 그 변수가 있는지만 (없으면 원래와 같은 오류) */
 } NovaOp;
 
 enum { VM_K_STACK = 0, VM_K_LOCAL = 1, VM_K_CONST = 2, VM_K_STR = 3 };
@@ -898,6 +899,15 @@ static void vm_stmt(VmCompiler* k, const NovaStmt* s) {
                     vm_direct_operand(k, ix, &ki, &iv);
                 }
                 vm_step(k, s);
+                /* 원래 실행기는 대상 · 인덱스를 먼저 읽는다: 없는 변수면 값을 계산하기 전에 같은 오류를 낸다 */
+                vm_emit(k, OP_CHECK_LOCAL);
+                vm_emit(k, tslot);
+                vm_emit(k, s->line);
+                if (ki == VM_K_LOCAL) {
+                    vm_emit(k, OP_CHECK_LOCAL);
+                    vm_emit(k, iv);
+                    vm_emit(k, s->line);
+                }
                 vm_expr(k, s->as.index_assign.value);
                 vm_emit(k, OP_INDEX_SET_L);
                 vm_emit(k, tslot);
@@ -1156,6 +1166,11 @@ static NOVA_NOINLINE int vm_do_binf(NovaEvaluator* eval, NovaEnv* env, const Nov
         const NovaValue* bp;
         const NovaValue* ap;
         /* 스택 피연산자는 오른쪽이 위 */
+        /* 왼쪽이 지역이면 오른쪽도 바로 읽는 피연산자다: 없는 변수 오류는 원래처럼 왼쪽 먼저 */
+        if (ka == VM_K_LOCAL && !vm_load_slot(eval, env, ins[4], c->slot_exprs[ins[4]])) {
+            vm_undefined_at(eval, c, ins[4], line);
+            return -1;
+        }
         if (kb == VM_K_STACK) { bv = stack[--*spp]; bp = &bv; }
         else if (kb == VM_K_CONST) { bv = nova_val_number(c->nums[ins[6]]); bp = &bv; }
         else {
@@ -1225,6 +1240,11 @@ static NOVA_NOINLINE int vm_do_cmpj(NovaEvaluator* eval, NovaEnv* env, const Nov
         NovaValue bv, av;
         const NovaValue* bp;
         const NovaValue* ap;
+        /* 왼쪽이 지역이면 오른쪽도 바로 읽는 피연산자다: 없는 변수 오류는 원래처럼 왼쪽 먼저 */
+        if (ka == VM_K_LOCAL && !vm_load_slot(eval, env, ins[4], c->slot_exprs[ins[4]])) {
+            vm_undefined_at(eval, c, ins[4], line);
+            return -1;
+        }
         if (kb == VM_K_STACK) { bv = stack[--*spp]; bp = &bv; }
         else if (kb == VM_K_CONST) { bv = nova_val_number(c->nums[ins[6]]); bp = &bv; }
         else {
@@ -1312,7 +1332,7 @@ static NovaExecResult vm_run(NovaEvaluator* eval, NovaEnv* env, const NovaChunk*
     for (int i = 0; i < c->iters; i++) iters[i].value = nova_val_none();
 
 #ifdef VM_THREADED
-    static void* const vm_labels[] = {&&L_OP_STEP, &&L_OP_NUM, &&L_OP_STR, &&L_OP_TRUE, &&L_OP_FALSE, &&L_OP_NONE, &&L_OP_LOAD_LOCAL, &&L_OP_LOAD_NAME, &&L_OP_STORE_LOCAL, &&L_OP_COMPOUND, &&L_OP_POP, &&L_OP_BINARY, &&L_OP_UNARY, &&L_OP_JUMP, &&L_OP_JUMP_IF_FALSE, &&L_OP_AND, &&L_OP_OR, &&L_OP_RETURN, &&L_OP_RETURN_NONE, &&L_OP_EVAL, &&L_OP_EXEC, &&L_OP_CALL, &&L_OP_INDEX, &&L_OP_LIST, &&L_OP_RANGE_PREP, &&L_OP_RANGE_NEXT, &&L_OP_ITER_PREP, &&L_OP_ITER_NEXT, &&L_OP_ITER_END, &&L_OP_BINF, &&L_OP_CMPJ, &&L_OP_BINF_LL, &&L_OP_BINF_LK, &&L_OP_BINF_SK, &&L_OP_BINF_SS, &&L_OP_CMPJ_LL, &&L_OP_CMPJ_LK, &&L_OP_CMPJT_LL, &&L_OP_CMPJT_LK, &&L_OP_STEP2, &&L_OP_ASSIGN_NAME, &&L_OP_RANGE_NEXT_NAME, &&L_OP_ITER_NEXT_NAME, &&L_OP_HALT, &&L_OP_INDEX_SET, &&L_OP_PROP_SET, &&L_OP_GETPROP, &&L_OP_METHOD_CHECK, &&L_OP_CALL_METHOD, &&L_OP_INDEX_L, &&L_OP_INDEX_SET_L, &&L_BAD};
+    static void* const vm_labels[] = {&&L_OP_STEP, &&L_OP_NUM, &&L_OP_STR, &&L_OP_TRUE, &&L_OP_FALSE, &&L_OP_NONE, &&L_OP_LOAD_LOCAL, &&L_OP_LOAD_NAME, &&L_OP_STORE_LOCAL, &&L_OP_COMPOUND, &&L_OP_POP, &&L_OP_BINARY, &&L_OP_UNARY, &&L_OP_JUMP, &&L_OP_JUMP_IF_FALSE, &&L_OP_AND, &&L_OP_OR, &&L_OP_RETURN, &&L_OP_RETURN_NONE, &&L_OP_EVAL, &&L_OP_EXEC, &&L_OP_CALL, &&L_OP_INDEX, &&L_OP_LIST, &&L_OP_RANGE_PREP, &&L_OP_RANGE_NEXT, &&L_OP_ITER_PREP, &&L_OP_ITER_NEXT, &&L_OP_ITER_END, &&L_OP_BINF, &&L_OP_CMPJ, &&L_OP_BINF_LL, &&L_OP_BINF_LK, &&L_OP_BINF_SK, &&L_OP_BINF_SS, &&L_OP_CMPJ_LL, &&L_OP_CMPJ_LK, &&L_OP_CMPJT_LL, &&L_OP_CMPJT_LK, &&L_OP_STEP2, &&L_OP_ASSIGN_NAME, &&L_OP_RANGE_NEXT_NAME, &&L_OP_ITER_NEXT_NAME, &&L_OP_HALT, &&L_OP_INDEX_SET, &&L_OP_PROP_SET, &&L_OP_GETPROP, &&L_OP_METHOD_CHECK, &&L_OP_CALL_METHOD, &&L_OP_INDEX_L, &&L_OP_INDEX_SET_L, &&L_OP_CHECK_LOCAL, &&L_BAD};
 #endif
     int sp = 0;
     int pc = 0;
@@ -1727,6 +1747,15 @@ static NovaExecResult vm_run(NovaEvaluator* eval, NovaEnv* env, const NovaChunk*
                 }
                 index_assign_computed(eval, env, st, nova_clone_value(*tv), nova_clone_value(key), rhs);
                 if (eval->had_error) goto fail;
+                VM_NEXT;
+            }
+            VM_CASE(OP_CHECK_LOCAL): {
+                int slot = code[pc + 1];
+                if (env->name_lens[slot] < 0 && !env_lookup_var_cached(eval, env, c->slot_exprs[slot])) {
+                    vm_undefined_at(eval, c, slot, code[pc + 2]);
+                    goto fail;
+                }
+                pc += 3;
                 VM_NEXT;
             }
             VM_CASE(OP_HALT):

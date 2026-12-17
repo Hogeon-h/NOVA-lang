@@ -5297,6 +5297,10 @@ static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
             return eval_get_prop_expr(eval, env, expr);
         case EXPR_UNARY: {
             NovaValue right = eval_expr(eval, env, expr->as.unary.right);
+            if (eval->had_error) { /* 안쪽 오류를 '-' 오류로 덮어쓰지 않는다 */
+                nova_free_value(&right);
+                return nova_val_none();
+            }
             NovaValue res = nova_val_none();
             if (expr->as.unary.op == TOK_NOT) {
                 res = nova_val_bool(!is_truthy(right));
