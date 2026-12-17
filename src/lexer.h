@@ -23,6 +23,7 @@ typedef enum {
     TOK_TO,
     TOK_TRY,
     TOK_CATCH,
+    TOK_FINALLY,
     TOK_CLASS,
     TOK_LAMBDA,
     TOK_RETURN,

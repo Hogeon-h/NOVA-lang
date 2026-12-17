@@ -133,6 +133,7 @@ struct NovaExpr {
             int var_count;
             NovaExpr* iter;
             NovaExpr* cond;     /* 없으면 NULL */
+            NovaExpr* key;      /* dict 내포 {key: elem for ...} 의 키 (리스트 내포는 NULL) */
         } listcomp;
         struct NovaValue* runtime_value;
     } as;
@@ -161,7 +162,8 @@ typedef enum {
     STMT_IMPORT,
     STMT_MATCH,
     STMT_THROW,
-    STMT_ASSERT
+    STMT_ASSERT,
+    STMT_DEL /* del xs[i] · del d[k]: as.expr 에 EXPR_INDEX */
 } NovaStmtKind;
 
 struct NovaStmt {
@@ -215,6 +217,7 @@ struct NovaStmt {
             int* name_lengths;
             int count;
             int capacity;
+            int is_nonlocal; /* nonlocal a, b (global 과 같은 모양) */
         } global_stmt;
         NovaExpr* return_value;
         struct {
@@ -283,7 +286,8 @@ struct NovaStmt {
             NovaStmt* try_block;
             const char* err_var_start;
             int err_var_length;
-            NovaStmt* catch_block;
+            NovaStmt* catch_block;   /* catch 가 없으면 NULL (그때는 finally_block 이 있다) */
+            NovaStmt* finally_block; /* 없으면 NULL */
         } try_catch;
         struct {
             NovaStmt** items;
