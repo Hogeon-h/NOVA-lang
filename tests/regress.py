@@ -186,6 +186,29 @@ t("fstring_nesting_too_deep", 'x = 1\nprint(f"{' + '(' * 400 + 'x' + ')' * 400 +
 t("elif_chain_limit", 'x = 5\nif x == 0:\n    print(0)\n' + ''.join(f'elif x == {i}:\n    print({i})\n' for i in range(1, 1200)), None, "Too many elif branches")
 t("elif_chain_ok", 'x = 950\nif x == 0:\n    print(0)\n' + ''.join(f'elif x == {i}:\n    print({i})\n' for i in range(1, 990)), "950")
 
+# 0.6.0: 함수 안에서 리스트 · dict · 객체에 담은 클로저는 함수가 끝나면 풀린다 (LSan 이 누수를 잡음)
+t("closure_in_list_freed", 'make f():\n    fs = []\n    for i in range(3):\n        push(fs, lambda: i)\n    return fs[1]()\nprint(f())', "2")
+t("closure_in_dict_obj_freed", 'class A:\n    pass\nmake g():\n    acc = {"h": [lambda: acc]}\n    a = A()\n    a.cb = lambda: a\n    return len(acc)\nprint(g())', "1")
+
+# 0.6.0 새 기능
+t("finally_return", 'make a():\n    try:\n        return "t"\n    finally:\n        print("fin")\nprint(a())', "fin\nt")
+t("finally_catch", 'make b():\n    try:\n        throw "boom"\n    catch e:\n        print("caught", e)\n        return 1\n    finally:\n        print("fin")\nprint(b())', "caught boom\nfin\n1")
+t("finally_overrides", 'make c():\n    try:\n        return 1\n    finally:\n        return 2\nmake h():\n    try:\n        throw "lost"\n    finally:\n        return "won"\nprint(c(), h())', "2 won")
+t("finally_loop_flow", 'for i in range(4):\n    try:\n        if i == 1:\n            continue\n        if i == 2:\n            break\n        print("b", i)\n    finally:\n        print("f", i)', "b 0\nf 0\nf 1\nf 2")
+t("finally_reraise", 'try:\n    try:\n        throw "inner"\n    finally:\n        print("cleanup")\ncatch e:\n    print("got", e)', "cleanup\ngot inner")
+t("finally_uncaught", 'try:\n    x = 1 / 0\nfinally:\n    print("fin")\nprint("no")', None, "Division by zero")
+t("finally_parse_error", 'try:\n    x = 1\nprint(x)', None, "Expected 'catch' or 'finally'")
+t("nonlocal_counter", 'make counter():\n    n = 0\n    make inc(k=1):\n        nonlocal n\n        n += k\n        return n\n    return inc\nc = counter()\nc()\nc(5)\nprint(c())', "7")
+t("nonlocal_two_levels", 'make outer():\n    x = "a"\n    make mid():\n        make inner():\n            nonlocal x\n            x = x + "b"\n        inner()\n        inner()\n    mid()\n    return x\nprint(outer())', "abb")
+t("nonlocal_missing", 'g = 1\nmake bad():\n    nonlocal g\nbad()', None, "No binding for nonlocal 'g' found")
+t("nonlocal_as_name", 'nonlocal = 3\nprint(nonlocal + 1)', "4")
+t("dict_comprehension", 'print({k: k * 2 for k in [1, 2, 3] if k != 2}, {k: v for k, v in [["x", 1]]}, {c: 1 for c in "ab"})', '{1: 2, 3: 6} {"x": 1} {"a": 1, "b": 1}')
+t("dict_comprehension_bad_key", 'print({[1]: 2 for i in [1]})', None, "Dict keys must be")
+t("del_items", 'xs = [1, 2, 3, 4]\nys = xs\ndel xs[1]\ndel xs[-1]\nd = {"a": 1, "b": 2}\ne = d\ndel d["a"]\nprint(xs, ys, d, e)', '[1, 3] [1, 2, 3, 4] {"b": 2} {"a": 1, "b": 2}')
+t("del_errors", 'try:\n    d = {}\n    del d["k"]\ncatch e:\n    print(e)\ntry:\n    xs = [1]\n    del xs[3]\ncatch e:\n    print(e)', 'Key not found in dict: "k"\nList index out of range')
+t("del_needs_item", 'x = 1\ndel x', None, "del needs an item")
+t("del_as_name", 'del = 5\nprint(del + 1)', "6")
+
 fails = 0
 for name, code, expect, err, args, err_count in T:
     p = os.path.join(TMP, f"{name}.nova")

@@ -104,6 +104,7 @@ static int is_stmt_boundary_keyword(NovaParser* parser, NovaTokenType type) {
         case TOK_CLASS:
         case TOK_TRY:
         case TOK_CATCH:
+        case TOK_FINALLY:
         case TOK_IF:
         case TOK_WHILE:
         case TOK_FOR:
@@ -1348,7 +1349,15 @@ static NovaExpr* parse_fstring(NovaParser* parser, NovaToken tok) {
     return f;
 }
 
+static NovaExpr* parse_comp_rest(NovaParser* parser, NovaExpr* key, NovaExpr* elem, int line,
+                                 NovaTokenType close, const char* close_msg);
+
 static NovaExpr* parse_listcomp_rest(NovaParser* parser, NovaExpr* elem, int line) {
+    return parse_comp_rest(parser, NULL, elem, line, TOK_RBRACKET, "Expected ']' after list comprehension");
+}
+
+static NovaExpr* parse_comp_rest(NovaParser* parser, NovaExpr* key, NovaExpr* elem, int line,
+                                 NovaTokenType close, const char* close_msg) {
     NovaExpr* lc = new_expr(EXPR_LISTCOMP, line);
     if (!lc) {
         parser->had_error = 1;
@@ -1357,6 +1366,7 @@ static NovaExpr* parse_listcomp_rest(NovaParser* parser, NovaExpr* elem, int lin
     }
     memset(&lc->as.listcomp, 0, sizeof lc->as.listcomp);
     lc->as.listcomp.elem = elem;
+    lc->as.listcomp.key = key;
     advance_tok(parser); /* for */
     do {
         consume(parser, TOK_IDENT, "Expected variable name after 'for'");
@@ -1381,7 +1391,7 @@ static NovaExpr* parse_listcomp_rest(NovaParser* parser, NovaExpr* elem, int lin
     if (!parser->had_error) consume(parser, TOK_IN, "Expected 'in' in list comprehension");
     if (!parser->had_error) lc->as.listcomp.iter = parse_or(parser);
     if (!parser->had_error && match_tok(parser, TOK_IF)) lc->as.listcomp.cond = parse_or(parser);
-    if (!parser->had_error) consume(parser, TOK_RBRACKET, "Expected ']' after list comprehension");
+    if (!parser->had_error) consume(parser, close, close_msg);
     if (parser->had_error) {
         free_expr(lc);
         return NULL;
@@ -1512,6 +1522,12 @@ static NovaExpr* parse_primary(NovaParser* parser) {
             if (!v || parser->had_error) {
                 free_expr(v);
                 break;
+            }
+            if (d->as.list_literal.count == 1 && check(parser, TOK_FOR)) {
+                /* dict 내포: {키: 값 for 변수 in 대상 if 조건} */
+                d->as.list_literal.count = 0; /* 키 식은 내포가 가져간다 */
+                free_expr(d);
+                return parse_comp_rest(parser, k, v, line, TOK_RBRACE, "Expected '}' after dict comprehension");
             }
             list_expr_add_item(parser, d, v);
             if (!match_tok(parser, TOK_COMMA)) break;
@@ -2015,10 +2031,14 @@ static NovaStmt* parse_try_catch_stmt(NovaParser* parser) {
         return NULL;
     }
 
-    consume(parser, TOK_CATCH, "Expected 'catch' block after 'try'");
-    if (parser->had_error) {
-        nova_free_stmt(stmt);
-        return NULL;
+    if (!match_tok(parser, TOK_CATCH)) {
+        /* try: ... finally: ... (catch 없이) */
+        consume(parser, TOK_FINALLY, "Expected 'catch' or 'finally' block after 'try'");
+        if (parser->had_error) {
+            nova_free_stmt(stmt);
+            return NULL;
+        }
+        goto parse_finally;
     }
 
     if (match_tok(parser, TOK_IDENT)) {
@@ -2044,6 +2064,18 @@ static NovaStmt* parse_try_catch_stmt(NovaParser* parser) {
         return NULL;
     }
 
+    if (!match_tok(parser, TOK_FINALLY)) return stmt;
+parse_finally:
+    consume(parser, TOK_COLON, "Expected ':' after 'finally'");
+    if (parser->had_error) {
+        nova_free_stmt(stmt);
+        return NULL;
+    }
+    stmt->as.try_catch.finally_block = parse_indented_block(parser);
+    if (!stmt->as.try_catch.finally_block || parser->had_error) {
+        nova_free_stmt(stmt);
+        return NULL;
+    }
     return stmt;
 }
 
@@ -2539,6 +2571,35 @@ static NovaStmt* parse_statement(NovaParser* parser) {
         advance_tok(parser);
         return parse_global_stmt(parser);
     }
+    if (token_is_ident_named(&parser->current, "del") && peek_next_type(parser) == TOK_IDENT) {
+        int line = parser->current.line;
+        advance_tok(parser);
+        NovaExpr* target = parse_expr(parser);
+        if (!target || parser->had_error) {
+            free_expr(target);
+            return NULL;
+        }
+        if (target->kind != EXPR_INDEX) {
+            free_expr(target);
+            error_at(parser, &parser->previous, "del needs an item like xs[i] or d[key]");
+            return NULL;
+        }
+        NovaStmt* ds = new_stmt(STMT_DEL, line);
+        if (!ds) {
+            free_expr(target);
+            parser->had_error = 1;
+            return NULL;
+        }
+        ds->as.expr = target;
+        if (check(parser, TOK_NEWLINE)) advance_tok(parser);
+        return ds;
+    }
+    if (token_is_ident_named(&parser->current, "nonlocal") && peek_next_type(parser) == TOK_IDENT) {
+        advance_tok(parser);
+        NovaStmt* nl = parse_global_stmt(parser);
+        if (nl) nl->as.global_stmt.is_nonlocal = 1;
+        return nl;
+    }
     if (token_is_ident_named(&parser->current, "const") && peek_next_type(parser) == TOK_IDENT) {
         return parse_const_stmt(parser);
     }
@@ -2791,6 +2852,11 @@ static void print_stmt(const NovaStmt* stmt, int indent) {
             print_expr(stmt->as.expr);
             printf("\n");
             break;
+        case STMT_DEL:
+            printf("del ");
+            print_expr(stmt->as.expr);
+            printf("\n");
+            break;
         case STMT_ASSIGN:
             printf("%.*s %s ", stmt->as.assign.name_length, stmt->as.assign.name_start,
                    assign_op_str(stmt->as.assign.op));
@@ -2902,12 +2968,19 @@ static void print_stmt(const NovaStmt* stmt, int indent) {
             printf("try:\n");
             print_stmt(stmt->as.try_catch.try_block, indent + 2);
             print_indent(indent);
-            printf("catch");
-            if (stmt->as.try_catch.err_var_start) {
-                printf(" %.*s", stmt->as.try_catch.err_var_length, stmt->as.try_catch.err_var_start);
+            if (stmt->as.try_catch.catch_block) {
+                printf("catch");
+                if (stmt->as.try_catch.err_var_start) {
+                    printf(" %.*s", stmt->as.try_catch.err_var_length, stmt->as.try_catch.err_var_start);
+                }
+                printf(":\n");
+                print_stmt(stmt->as.try_catch.catch_block, indent + 2);
             }
-            printf(":\n");
-            print_stmt(stmt->as.try_catch.catch_block, indent + 2);
+            if (stmt->as.try_catch.finally_block) {
+                if (stmt->as.try_catch.catch_block) print_indent(indent);
+                printf("finally:\n");
+                print_stmt(stmt->as.try_catch.finally_block, indent + 2);
+            }
             break;
         case STMT_BLOCK:
             for (int i = 0; i < stmt->as.block.count; i++) {
@@ -2967,6 +3040,7 @@ static void free_expr(NovaExpr* expr) {
             free((void*)expr->as.super_ref.self_name);
             break;
         case EXPR_LISTCOMP:
+            free_expr(expr->as.listcomp.key);
             free_expr(expr->as.listcomp.elem);
             free_expr(expr->as.listcomp.iter);
             free_expr(expr->as.listcomp.cond);
@@ -3064,6 +3138,7 @@ void nova_free_stmt(NovaStmt* stmt) {
     }
     switch (stmt->kind) {
         case STMT_EXPR:
+        case STMT_DEL:
             free_expr(stmt->as.expr);
             break;
         case STMT_ASSIGN:
@@ -3211,6 +3286,7 @@ void nova_free_stmt(NovaStmt* stmt) {
             stmt->as.try_catch.err_var_start = NULL;
             stmt->as.try_catch.err_var_length = 0;
             nova_free_stmt(stmt->as.try_catch.catch_block);
+            nova_free_stmt(stmt->as.try_catch.finally_block);
             break;
         case STMT_BLOCK:
             for (int i = 0; i < stmt->as.block.count; i++) {

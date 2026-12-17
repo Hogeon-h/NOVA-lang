@@ -113,6 +113,9 @@ struct NovaEnv {
        names_owner 는 이 env 가 붙잡고 있어서 이름이 먼저 사라지지 않는다 */
     int borrowed_names;
     const NovaStmt* names_owner;
+    char** nonlocal_names; /* nonlocal 로 선언한 이름: 대입하면 바깥 함수의 변수를 바꾼다 */
+    int* nonlocal_name_lens;
+    int nonlocal_count;
 };
 
 struct NovaEvaluator {
