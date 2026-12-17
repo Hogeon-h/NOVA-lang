@@ -4,11 +4,11 @@
 
 Built with **C**, NOVA aims to combine simple syntax with a portable runtime and flexible host-engine interoperability.
 
-> **Current Version:** v0.5.0 (Pre-release)
+> **Current Version:** v0.6.0 (Pre-release)
 
-See [the v0.4.2 language specification](docs/spec-v0.4.2.md) for the implemented language syntax and runtime contracts. The v0.5.0 release focuses on runtime stability and validation; it does not add language features.
+See [the v0.4.2 language specification](docs/spec-v0.4.2.md) for the implemented language syntax and runtime contracts. v0.6.0 adds a bytecode VM, cached host calls, `finally`, `nonlocal`, dict comprehensions and `del`; see the changelog for details.
 
-> **Development Status:** NOVA currently supports dynamic typing, functions (including `*args` / `**kwargs`), closures, lambdas, classes with inheritance, `try`/`catch`/`throw`, `match`, keyword arguments, global declarations, constants and enums, modules (`import`), lists, dicts, UTF-8 strings with f-strings and slices, collection and string utilities, and C host integration. Its runtime includes reference-counted memory management, Copy-on-Write (CoW) lists and dicts, and host safety limits for recursion and infinite loops. Development is ongoing, with a focus on runtime stability, memory safety, and language improvements.
+> **Development Status:** NOVA currently supports dynamic typing, functions (including `*args` / `**kwargs`), closures (with `nonlocal`), lambdas, classes with inheritance, `try`/`catch`/`finally`/`throw`, `match`, keyword arguments, global declarations, constants and enums, modules (`import`), lists, dicts (with comprehensions and `del`), UTF-8 strings with f-strings and slices, collection and string utilities, and C host integration. Functions and loops run on a bytecode VM with fallback to the tree-walking evaluator. Its runtime includes reference-counted memory management, Copy-on-Write (CoW) lists and dicts, and host safety limits for recursion and infinite loops. Development is ongoing, with a focus on runtime stability, memory safety, and language improvements.
 
 ---
 
@@ -22,7 +22,7 @@ See [the v0.4.2 language specification](docs/spec-v0.4.2.md) for the implemented
 
 ---
 
-## Language Features (v0.5.0)
+## Language Features (v0.6.0)
 
 ### 1. Syntax and Variables
 
@@ -97,6 +97,8 @@ print(setup.grip, "wing" in setup, setup.get("rake", 0))
 - `d[k]`, `d[k] = v`, `d[k] += v`, `d.key` (read), `in`, `for k in d`, `len()`
 - `keys()`, `values()`, `items()`, `get(d, k, default)`, `pop(d, k[, default])`, `remove()`, `clear()`, `merge(a, b)`
 - Copy-on-write like lists, also when nested or stored on objects
+- Dict comprehensions: `{c.name: c.gap for c in cars if c.gap < 1}`
+- `del d[k]` removes a key; `del xs[i]` removes a list item (both copy-on-write)
 
 **Strings**
 
@@ -165,6 +167,17 @@ Supported features include:
 - Recursive function calls (deep recursion stops with a catchable `Maximum recursion depth exceeded` error instead of crashing the host)
 - Lambda expressions: `double = lambda x: x * 2`, `lambda x, y=2: x * y`
 - Global variable declarations using `global`
+- `nonlocal x` lets an inner function reassign a variable of the enclosing function (`No binding for nonlocal 'x' found` if there is none)
+
+```python
+make counter():
+    n = 0
+    make inc(k=1):
+        nonlocal n
+        n += k
+        return n
+    return inc
+```
 
 Example:
 
@@ -253,7 +266,12 @@ try:
     value = data[10]
 catch err:
     print("failed:", err)
+finally:
+    print("always runs")
 ```
+
+- `finally` always runs, after `try` or `catch`, also when they `return`, `break` or `continue`; `try:` … `finally:` without `catch` is allowed and lets the error continue after the cleanup
+- A `return`, `break`, `continue` or error inside `finally` replaces the earlier result (as in Python)
 
 - `throw value` raises an error whose message is the value as text
 - `assert condition, "message"`
@@ -273,7 +291,7 @@ Current memory management features include:
 - Reference counting for managed values
 - Copy-on-Write (CoW) list mutation
 - Value cloning and release operations
-- Environment and closure lifetime management
+- Environment and closure lifetime management (closures that a function stores in its own lists, dicts or objects are freed when the call ends; closures that escape and still form a cycle are not collected, as there is no tracing garbage collector)
 - AST allocation and cleanup
 - Runtime error cleanup paths
 
@@ -379,7 +397,7 @@ These profile percentages are directional: `gprof` samples at 10 ms resolution a
 - **Fallback.** Any statement or expression the compiler does not handle natively (try, match, list comprehensions, f-strings, built-in calls, ...) is run by the tree-walking evaluator in the same environment. Functions that use `global` or `const` are not compiled.
 - **Loops outside functions** (top-level code, class bodies) are compiled too, using name lookups instead of slots.
 
-Statement counting for the step limit, line numbers and every error message are unchanged. `make vm-diff` runs all regression programs, each of them wrapped in a function, and VM-specific cases through a VM build and a `-DNOVA_NO_VM` build and checks that stdout, stderr, exit codes and step-limit stops are identical (1374 runs). GCC and Clang use threaded dispatch (computed goto); other compilers, including MSVC, use a `switch` (`-DNOVA_VM_SWITCH` forces it). Compiled bytecode is attached to the shared syntax tree with an atomic compare-and-swap, so one program can still run on several threads.
+Statement counting for the step limit, line numbers and every error message are unchanged. `make vm-diff` runs all regression programs, each of them wrapped in a function, and VM-specific cases through a VM build and a `-DNOVA_NO_VM` build and checks that stdout, stderr, exit codes and step-limit stops are identical (1518 runs). `make vm-fuzz` does the same with random programs (functions, loops, `try`/`finally`, closures, `nonlocal`, objects, indexing, `del`); about 3,500 were compared during development with no differences. GCC and Clang use threaded dispatch (computed goto); other compilers, including MSVC, use a `switch` (`-DNOVA_VM_SWITCH` forces it). Compiled bytecode is attached to the shared syntax tree with an atomic compare-and-swap, so one program can still run on several threads.
 
 Local measurements (larger workloads, best of 3, startup included; Python 3.13 for reference):
 
@@ -387,11 +405,11 @@ Local measurements (larger workloads, best of 3, startup included; Python 3.13 f
 |---|---:|---:|---:|---:|
 | Recursive `fib(27)` | 0.114 s | 0.056 s | 2.0x | 0.030 s |
 | `while` loop, 3M iterations in a function | 0.530 s | 0.128 s | 4.1x | 0.124 s |
-| `for range` loop, 3M iterations at top level | 0.227 s | 0.154 s | 1.5x | 0.156 s |
-| Objects (constructor + method + properties) | 0.204 s | 0.094 s | 2.2x | 0.041 s |
+| `for range` loop, 3M iterations at top level | 0.227 s | 0.161 s | 1.4x | 0.156 s |
+| Objects (constructor + method + properties) | 0.204 s | 0.091 s | 2.2x | 0.041 s |
 | Dict reads and writes with string keys | 0.191 s | 0.087 s | 2.2x | 0.040 s |
-| List build, iterate, index assignment | 0.071 s | 0.033 s | 2.2x | 0.029 s |
-| Closure calls | 0.078 s | 0.046 s | 1.7x | 0.035 s |
+| List build, iterate, index assignment | 0.071 s | 0.035 s | 2.0x | 0.029 s |
+| Closure calls | 0.078 s | 0.047 s | 1.7x | 0.035 s |
 
 Deep recursion and object-heavy code are still about 2x behind CPython; the remaining cost is call-frame setup.
 
@@ -407,16 +425,32 @@ Deep recursion and object-heavy code are still about 2x behind CPython; the rema
 
 ## Changelog
 
-### Unreleased — Bytecode VM, fuzzing fixes, thread-safe programs, faster objects
+### v0.6.0 (Pre-release) — Bytecode VM, new syntax, stability
+
+**New syntax**
+
+- `try` / `catch` / `finally`, and `try` / `finally` without `catch`
+- `nonlocal` declarations
+- Dict comprehensions `{k: v for ... in ... if ...}`
+- `del xs[i]` and `del d[k]`
+- `finally` is a new keyword; `nonlocal` and `del` are only special at the start of a statement, so existing variables or functions with those names keep working
+
+**Stability**
+
+- Closures stored in a function's own lists, dicts or objects (for example `push(handlers, lambda: ...)`) no longer leak their environment after the call
+- `-x` no longer replaces an error raised while evaluating `x` with `Unary '-' requires a number`
+- `make vm-fuzz`: random-program comparison of the VM and the tree-walking evaluator under ASan/UBSan/LSan, also run by `make test`
 
 **Bytecode VM** (see *Bytecode VM* above)
 
 - Functions and loops are compiled to bytecode on first run, with fixed local slots, fused arithmetic/compare instructions, direct calls between compiled functions, direct method calls and constructors, and copy-free local indexing; unsupported code falls back to the tree-walking evaluator in the same environment
-- 1.5x to 4x faster on loops, recursion, objects, dicts and lists; identical output, errors and step counting (`make vm-diff`, also run by `make test`)
+- 1.4x to 4x faster on loops, recursion, objects, dicts and lists; identical output, errors and step counting (`make vm-diff`, also run by `make test`)
 - Fixed: `for i in range(...)` inside functions built the whole list when the parser stored an empty argument-expansion array; it now counts lazily like at the top level
 - New host API: `nova_host_get_func`, `nova_host_call_cached`, `nova_host_call_numbers`, `nova_host_func_free` (call a function by handle every frame)
 - `make` now builds `./nova` with `-O2` (it was unoptimised)
-- `NovaStmt` gained `vm_chunk` fields (function, `while` and `for` nodes); `NovaEvaluator` and `NovaValue` are unchanged, so Rust/C hosts that mirror them do not need changes
+- `NovaEvaluator` and `NovaValue` are unchanged, so Rust/C hosts that mirror them do not need changes. `NovaEnv` (nonlocal names), `NovaStmt` (`vm_chunk` fields, `finally` block) and token numbers (`TOK_FINALLY`) changed: rebuild hosts that use those structs directly
+
+**Earlier unreleased work included in v0.6.0**
 
 **Safety (found with libFuzzer, ASan, UBSan and TSan)**
 
@@ -561,6 +595,7 @@ NOVA-lang/
 ├── tests/
 │   ├── regress.py    # make regress
 │   ├── vm_diff.py    # make vm-diff (VM build vs tree-walker build)
+│   ├── vm_fuzz.py    # make vm-fuzz (random programs, VM vs tree-walker)
 │   ├── host_api.c    # C host API typed-error test
 │   └── thread_shared_program.c # make thread-test (one program, many threads)
 └── examples/
@@ -593,6 +628,7 @@ make host-test  # typed C host API test
 make regress    # regression suite
 make spec-test  # execute NOVA examples embedded in the language specification
 make vm-diff    # compare the bytecode VM with the tree-walking evaluator
+make vm-fuzz    # same with random programs (FUZZ_N=150 FUZZ_SEED=1)
 make benchmark  # local NOVA/Python/Lua 5.4/Wren benchmarks (available runtimes)
 ```
 
