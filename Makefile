@@ -69,7 +69,7 @@ spec-test: asan
 benchmark: $(BENCH_BIN)
 	python3 benchmarks/run.py --nova ./$(BENCH_BIN)
 
-$(BENCH_BIN): $(SRCS)
+$(BENCH_BIN): $(SRCS) src/*.h
 	$(CC) $(CFLAGS) -O2 $(SRCS) $(LDFLAGS) -o $(BENCH_BIN)
 
 clean:

@@ -1958,7 +1958,45 @@ static NovaExecResult vm_run(NovaEvaluator* eval, NovaEnv* env, const NovaChunk*
                 NovaValue* args = &stack[sp - argc];
                 NovaValue callee = stack[sp - argc - 1];
                 NovaValue r;
-                if (!vm_fast_call(eval, callee, argc, args, line, &r)) {
+                if (callee.kind == VAL_CLASS && callee.as.class_val && argc <= 16) {
+                    /* 클래스(...) : 객체를 만들고 init 을 바로 부른다 (call_value_kw_impl 의 클래스 길과 같음) */
+                    NovaClass* cls = callee.as.class_val;
+                    const NovaClass* owner = cls;
+                    const NovaStmt* init_decl = class_find_method_owner(cls, "init", 4, &owner);
+                    NovaValue inst = make_instance_value(cls);
+                    if (inst.kind != VAL_INSTANCE) {
+                        runtime_error(eval, line, "Out of memory creating class instance");
+                        r = nova_val_none();
+                    } else if (init_decl) {
+                        NovaValue fn_val;
+                        memset(&fn_val, 0, sizeof fn_val);
+                        fn_val.kind = VAL_FUNC;
+                        fn_val.as.func_val.decl = init_decl;
+                        fn_val.as.func_val.closure = owner->closure ? owner->closure : eval->globals;
+                        /* 스택에서 클래스 자리에 self 를 넣어 [self, 인자...] 를 만든다 (클래스 값은 따로 붙잡아 둠) */
+                        NovaValue* full = &stack[sp - argc - 1];
+                        full[0] = nova_clone_value(inst);
+                        NovaValue init_ret;
+                        if (!vm_fast_call(eval, fn_val, argc + 1, full, line, &init_ret)) {
+                            init_ret = call_value_checked(eval, fn_val, argc + 1, full, full, NULL, NULL, line);
+                        }
+                        nova_free_value(&init_ret);
+                        nova_free_value(&full[0]);
+                        full[0] = callee; /* 아래에서 같이 놓는다 */
+                        if (eval->had_error) {
+                            nova_free_value(&inst);
+                            r = nova_val_none();
+                        } else {
+                            r = inst;
+                        }
+                    } else if (argc > 0) {
+                        nova_free_value(&inst);
+                        runtime_error(eval, line, "Class has no 'init' method to accept arguments");
+                        r = nova_val_none();
+                    } else {
+                        r = inst;
+                    }
+                } else if (!vm_fast_call(eval, callee, argc, args, line, &r)) {
                     r = call_value_checked(eval, callee, argc, args, args, NULL, NULL, line);
                 }
                 for (int i = 0; i < argc; i++) nova_free_value(&args[i]);
