@@ -9,7 +9,7 @@ HOST_TEST_BIN := nova_host_test_asan
 THREAD_TEST_BIN := nova_thread_test_tsan
 BENCH_BIN := nova_bench
 
-.PHONY: all asan asan-novm vm-diff test host-test thread-test regress spec-test benchmark clean
+.PHONY: all asan asan-novm vm-diff vm-fuzz test host-test thread-test regress spec-test benchmark clean
 
 all: $(TARGET)
 
@@ -28,7 +28,13 @@ asan-novm: $(SRCS)
 vm-diff: asan asan-novm
 	python3 tests/vm_diff.py ./$(ASAN_BIN) ./$(ASAN_BIN)_novm
 
-test: asan host-test regress spec-test vm-diff
+# 무작위 프로그램으로 두 판 비교 (FUZZ_N 개, FUZZ_SEED 시드)
+FUZZ_N ?= 150
+FUZZ_SEED ?= 1
+vm-fuzz: asan asan-novm
+	python3 tests/vm_fuzz.py ./$(ASAN_BIN) ./$(ASAN_BIN)_novm $(FUZZ_N) $(FUZZ_SEED)
+
+test: asan host-test regress spec-test vm-diff vm-fuzz
 	@set -e
 	@TMP_DIR=$$(mktemp -d); \
 	trap 'rm -rf "$$TMP_DIR"' EXIT; \
