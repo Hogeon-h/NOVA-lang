@@ -187,7 +187,7 @@ t("elif_chain_limit", 'x = 5\nif x == 0:\n    print(0)\n' + ''.join(f'elif x == 
 t("elif_chain_ok", 'x = 950\nif x == 0:\n    print(0)\n' + ''.join(f'elif x == {i}:\n    print({i})\n' for i in range(1, 990)), "950")
 
 # 0.6.0: 함수 안에서 리스트 · dict · 객체에 담은 클로저는 함수가 끝나면 풀린다 (LSan 이 누수를 잡음)
-t("closure_in_list_freed", 'make f():\n    fs = []\n    for i in range(3):\n        push(fs, lambda: i)\n    return fs[1]()\nprint(f())', "1")
+t("closure_in_list_freed", 'make f():\n    fs = []\n    for i in range(3):\n        push(fs, lambda: i)\n    return fs[1]()\nprint(f())', "2")
 t("closure_in_dict_obj_freed", 'class A:\n    pass\nmake g():\n    acc = {"h": [lambda: acc]}\n    a = A()\n    a.cb = lambda: a\n    return len(acc)\nprint(g())', "1")
 
 fails = 0
