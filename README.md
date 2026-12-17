@@ -302,18 +302,6 @@ Each host call (`nova_host_eval_string`, `nova_host_eval_file`, `nova_host_call_
 
 Native functions can raise classified errors with `nova_raise_typed(eval, "NetworkError", code, message)`. The host can inspect `eval->last_error_type` and `eval->last_error_code`; scripts can query the last error with `error_type()` and `error_code()`.
 
-**Calling the same function every frame.** Look the function up once and keep a handle:
-
-```c
-NovaHostFunc* on_update = nova_host_get_func(&eval, "on_update"); /* NULL if missing */
-double args[2] = {dt, lap}, result = 0;
-nova_host_call_numbers(&eval, on_update, 2, args, &result);        /* numbers in, number out */
-nova_host_call_cached(&eval, on_update, argc, argv, &out);         /* any NovaValue arguments */
-nova_host_func_free(on_update);
-```
-
-The handle remembers the name, so it keeps working after the script is reloaded or the function is redefined. It skips the name lookup and, for compiled functions, the general argument-binding path (about 1.5x faster per call than `nova_host_call_func`). Errors and the step limit behave exactly as with `nova_host_call_func`.
-
 Other host settings: `nova_host_set_seed(&eval, seed)` for `random()`, `nova_host_set_import_dir(&eval, dir)` to allow `import`.
 
 Call `nova_host_set_step_limit(&eval, n)` to cap how many statements one host call may run (`0` = unlimited, the default). A script that loops forever then stops with `Step limit exceeded (possible infinite loop)`, which `try`/`catch` cannot swallow, so a bad script cannot freeze the host. The CLI accepts the same limit: `nova --max-steps 1000000 script.nova`.
@@ -366,57 +354,21 @@ The function profile showed `nova_env_try_break_cycle` at 15.3% across about 2 m
 
 Environment lookup now uses a hybrid index: scopes with fewer than eight bindings keep linear lookup, while larger scopes use a per-environment open-addressed name index. Binding lengths are cached in both paths. If index allocation fails, the index is discarded and lookup safely falls back to the linear path. The index is updated for script and C Host API bindings and freed with its environment.
 
-These profile percentages are directional: `gprof` samples at 10 ms resolution and instrumentation changes runtime cost. The shared development container also showed high benchmark CV, so the cross-language table above is not proof of optimization speedup.
-
-### Bytecode VM
-
-`make` functions and loops are compiled to bytecode the first time they run (`src/vm.h`); everything else still runs on the tree-walking evaluator, and the two mix freely:
-
-- **Fixed local slots.** A function's parameters and assigned locals get slot numbers at compile time and are read and written by index. The slots live in the normal call environment but stay invisible to name lookup until first assigned, so reading a name before assigning it still reads the outer variable, closures still capture the environment, and fallback code sees the same variables.
-- **Fused instructions.** Arithmetic and comparisons read locals and constants directly (`total = total + i`, `while i < n`), loops jump back with the condition check at the bottom, and `for x in range(...)` / `for x in list` run without building lists.
-- **Direct calls.** Calls between compiled functions, method calls on objects and class construction bind arguments straight into the callee's frame. Call frames are recycled.
-- **Copy-free indexing.** `d["key"]`, `xs[i]`, `d["key"] = v` and `xs[i] = v` on local variables use the constant key without copying it and keep copy-on-write semantics.
-- **Fallback.** Any statement or expression the compiler does not handle natively (try, match, list comprehensions, f-strings, built-in calls, ...) is run by the tree-walking evaluator in the same environment. Functions that use `global` or `const` are not compiled.
-- **Loops outside functions** (top-level code, class bodies) are compiled too, using name lookups instead of slots.
-
-Statement counting for the step limit, line numbers and every error message are unchanged. `make vm-diff` runs all regression programs, each of them wrapped in a function, and VM-specific cases through a VM build and a `-DNOVA_NO_VM` build and checks that stdout, stderr, exit codes and step-limit stops are identical (1374 runs). GCC and Clang use threaded dispatch (computed goto); other compilers, including MSVC, use a `switch` (`-DNOVA_VM_SWITCH` forces it). Compiled bytecode is attached to the shared syntax tree with an atomic compare-and-swap, so one program can still run on several threads.
-
-Local measurements (larger workloads, best of 3, startup included; Python 3.13 for reference):
-
-| Workload | Before | After | Speedup | Python |
-|---|---:|---:|---:|---:|
-| Recursive `fib(27)` | 0.114 s | 0.056 s | 2.0x | 0.030 s |
-| `while` loop, 3M iterations in a function | 0.530 s | 0.128 s | 4.1x | 0.124 s |
-| `for range` loop, 3M iterations at top level | 0.227 s | 0.154 s | 1.5x | 0.156 s |
-| Objects (constructor + method + properties) | 0.204 s | 0.094 s | 2.2x | 0.041 s |
-| Dict reads and writes with string keys | 0.191 s | 0.087 s | 2.2x | 0.040 s |
-| List build, iterate, index assignment | 0.071 s | 0.033 s | 2.2x | 0.029 s |
-| Closure calls | 0.078 s | 0.046 s | 1.7x | 0.035 s |
-
-Deep recursion and object-heavy code are still about 2x behind CPython; the remaining cost is call-frame setup.
+These profile percentages are directional: `gprof` samples at 10 ms resolution and instrumentation changes runtime cost. The shared development container also showed high benchmark CV, so the cross-language table above is not proof of optimization speedup. The next profile target is AST statement dispatch (`exec_stmt`); Bytecode VM work remains separate until profiling on a stable host justifies it.
 
 ---
 
 ## Development Roadmap
 
 - Define concrete requirements for any additional general-purpose standard-library helpers before adding new APIs.
-- Reduce call-frame setup cost (recursion and method calls are about 2x behind CPython).
-- Compile more expression kinds natively (built-in calls such as `len`/`str`/`push`, f-strings, list comprehensions) instead of falling back to the tree-walking evaluator.
+- Re-profile environment lookup by scope size and closure depth, and investigate AST statement dispatch after collecting stable-host measurements.
+- Keep bytecode VM conversion and hot-path optimization as a separate investigation until profiling identifies an evaluator bottleneck.
 
 ---
 
 ## Changelog
 
-### Unreleased — Bytecode VM, fuzzing fixes, thread-safe programs, faster objects
-
-**Bytecode VM** (see *Bytecode VM* above)
-
-- Functions and loops are compiled to bytecode on first run, with fixed local slots, fused arithmetic/compare instructions, direct calls between compiled functions, direct method calls and constructors, and copy-free local indexing; unsupported code falls back to the tree-walking evaluator in the same environment
-- 1.5x to 4x faster on loops, recursion, objects, dicts and lists; identical output, errors and step counting (`make vm-diff`, also run by `make test`)
-- Fixed: `for i in range(...)` inside functions built the whole list when the parser stored an empty argument-expansion array; it now counts lazily like at the top level
-- New host API: `nova_host_get_func`, `nova_host_call_cached`, `nova_host_call_numbers`, `nova_host_func_free` (call a function by handle every frame)
-- `make` now builds `./nova` with `-O2` (it was unoptimised)
-- `NovaStmt` gained `vm_chunk` fields (function, `while` and `for` nodes); `NovaEvaluator` and `NovaValue` are unchanged, so Rust/C hosts that mirror them do not need changes
+### Unreleased — Fuzzing fixes, thread-safe programs, faster objects
 
 **Safety (found with libFuzzer, ASan, UBSan and TSan)**
 
@@ -552,7 +504,6 @@ NOVA-lang/
 │   ├── lexer.c       # tokens
 │   ├── parser.c      # AST
 │   ├── eval.c        # evaluator
-│   ├── vm.h          # bytecode compiler + VM (included by eval.c)
 │   ├── mem.c         # reference counting, values, environments
 │   ├── dict.c        # dict (ordered hash table)
 │   ├── nstr.c        # UTF-8, number formatting, string buffer
@@ -560,7 +511,6 @@ NOVA-lang/
 │   └── nova_host.c   # C host API
 ├── tests/
 │   ├── regress.py    # make regress
-│   ├── vm_diff.py    # make vm-diff (VM build vs tree-walker build)
 │   ├── host_api.c    # C host API typed-error test
 │   └── thread_shared_program.c # make thread-test (one program, many threads)
 └── examples/
@@ -592,7 +542,6 @@ make test       # sanitizer checks
 make host-test  # typed C host API test
 make regress    # regression suite
 make spec-test  # execute NOVA examples embedded in the language specification
-make vm-diff    # compare the bytecode VM with the tree-walking evaluator
 make benchmark  # local NOVA/Python/Lua 5.4/Wren benchmarks (available runtimes)
 ```
 
