@@ -5,3 +5,5 @@ nova_lexer
 nova_parser
 *.o
 *.dSYM/
+nova_thread_test_tsan
+nova_bench

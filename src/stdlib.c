@@ -266,7 +266,9 @@ static NovaValue n_seed(NovaEvaluator* eval, int argc, const NovaValue* argv, vo
     (void)u;
     double s;
     if (argc != 1 || !num_arg(eval, argv, 0, &s, "seed() requires a number")) return nova_val_none();
-    nova_host_set_seed(eval, (unsigned long long)(long long)s);
+    /* 범위 밖 실수를 정수로 바꾸면 정의되지 않은 동작이라 끝값으로 자른다 */
+    long long si = s != s ? 0 : s >= 9223372036854775807.0 ? LLONG_MAX : s <= -9223372036854775808.0 ? LLONG_MIN : (long long)s;
+    nova_host_set_seed(eval, (unsigned long long)si);
     return nova_val_none();
 }
 

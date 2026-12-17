@@ -6,9 +6,10 @@ CORE_SRCS := $(filter-out src/main.c,$(SRCS))
 TARGET  := nova
 ASAN_BIN:= nova_asan
 HOST_TEST_BIN := nova_host_test_asan
+THREAD_TEST_BIN := nova_thread_test_tsan
 BENCH_BIN := nova_bench
 
-.PHONY: all asan test host-test regress spec-test benchmark clean
+.PHONY: all asan test host-test thread-test regress spec-test benchmark clean
 
 all: $(TARGET)
 
@@ -43,6 +44,13 @@ host-test: $(HOST_TEST_BIN)
 $(HOST_TEST_BIN): $(CORE_SRCS) tests/host_api.c
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -g $(CORE_SRCS) tests/host_api.c $(LDFLAGS) -o $@
 
+# 파싱 결과 하나를 여러 스레드에서 동시에 실행 (ThreadSanitizer 가 필요하다)
+thread-test: $(THREAD_TEST_BIN)
+	./$(THREAD_TEST_BIN)
+
+$(THREAD_TEST_BIN): $(CORE_SRCS) tests/thread_shared_program.c
+	$(CC) $(CFLAGS) -fsanitize=thread -g -O1 $(CORE_SRCS) tests/thread_shared_program.c $(LDFLAGS) -pthread -o $@
+
 regress: asan
 	python3 tests/regress.py ./$(ASAN_BIN)
 
@@ -56,4 +64,4 @@ $(BENCH_BIN): $(SRCS)
 	$(CC) $(CFLAGS) -O2 $(SRCS) $(LDFLAGS) -o $(BENCH_BIN)
 
 clean:
-	rm -f $(TARGET) $(ASAN_BIN) $(HOST_TEST_BIN) $(BENCH_BIN)
+	rm -f $(TARGET) $(ASAN_BIN) $(HOST_TEST_BIN) $(THREAD_TEST_BIN) $(BENCH_BIN)

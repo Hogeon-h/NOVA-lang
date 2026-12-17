@@ -281,6 +281,8 @@ The runtime is developed and tested with AddressSanitizer (ASan), UndefinedBehav
 
 Memory safety and ownership correctness remain active development priorities.
 
+Known limitation: reference counting does not reclaim objects that point back to themselves, directly (`self.me = self`) or through other objects (`a.other = b` and `b.other = a`). Such objects stay allocated after the script drops them. Closures and functions that capture their own scope are cleaned up; object cycles are not yet. Break long-lived object cycles by setting the link to `None` when done.
+
 ### 8. C Host Integration
 
 NOVA provides a C host API through `nova_host`.
@@ -303,6 +305,10 @@ Native functions can raise classified errors with `nova_raise_typed(eval, "Netwo
 Other host settings: `nova_host_set_seed(&eval, seed)` for `random()`, `nova_host_set_import_dir(&eval, dir)` to allow `import`.
 
 Call `nova_host_set_step_limit(&eval, n)` to cap how many statements one host call may run (`0` = unlimited, the default). A script that loops forever then stops with `Step limit exceeded (possible infinite loop)`, which `try`/`catch` cannot swallow, so a bad script cannot freeze the host. The CLI accepts the same limit: `nova --max-steps 1000000 script.nova`.
+
+The step limit counts statements, not work done inside built-in functions, so one statement such as `sorted(huge_list)` still runs to completion. Keep a time budget on the host side as well if scripts are untrusted.
+
+**Threads.** One parsed program (`NovaProgram`) may be run by several evaluators on different threads at the same time; the shared syntax tree uses atomic reference counts and its lookup caches are safe to share. Everything else belongs to one thread at a time: an evaluator, the values it returns, and native functions' `userdata`. Do not pass a `NovaValue` or call into one `NovaEvaluator` from two threads at once. `make thread-test` checks the shared-program case under ThreadSanitizer.
 
 The recursion guard defaults to 512 KB of C stack (half of the default 1 MB Windows thread stack). Hosts that run scripts on a bigger stack can raise it at compile time with `-DNOVA_MAX_STACK_BYTES=...`.
 
@@ -361,6 +367,28 @@ These profile percentages are directional: `gprof` samples at 10 ms resolution a
 ---
 
 ## Changelog
+
+### Unreleased — Fuzzing fixes, thread-safe programs, faster objects
+
+**Safety (found with libFuzzer, ASan, UBSan and TSan)**
+
+- A stray block keyword such as `catch:` at the top level no longer makes the parser loop forever
+- Fixed a double free when a chained comparison like `1 < 2 <` fails to parse
+- Very deeply nested expressions now stop with `Expression is nested too deeply` instead of overflowing the C stack (limit 200 levels, `-DNOVA_MAX_EXPR_DEPTH=...`); an `if` takes at most 1000 `elif` branches
+- Huge numbers no longer cause undefined behaviour when converted to integers: bitwise operators raise `Bitwise operand is too large`, and ranges, indexes, slices, string repetition, `%x` formatting and `seed()` clamp safely; huge format widths raise `Bad format spec`
+- One parsed `NovaProgram` can now be run by evaluators on several threads at once (atomic AST reference counts); `make thread-test` runs this under ThreadSanitizer
+- 17 new regression cases (168 total) under ASan/UBSan/LSan
+
+**Performance**
+
+- Object property reads and writes remember where they found the property last time and skip `strlen`
+- Method calls on objects no longer create and release a temporary function value
+- Rarely used expression kinds moved out of the main evaluator loop so the hot paths stay small
+- Object-heavy benchmark about 13% faster; loops, recursion, strings and tables unchanged (within measurement noise)
+
+**C host compatibility**
+
+- No changes to `eval.h` or `nova_host.h` functions; `NovaParser` gained one field, so rebuild hosts that embed the parser struct
 
 ### v0.5.0 (Pre-release) — Runtime Stability
 
@@ -483,7 +511,8 @@ NOVA-lang/
 │   └── nova_host.c   # C host API
 ├── tests/
 │   ├── regress.py    # make regress
-│   └── host_api.c    # C host API typed-error test
+│   ├── host_api.c    # C host API typed-error test
+│   └── thread_shared_program.c # make thread-test (one program, many threads)
 └── examples/
     └── Sample NOVA scripts and test cases
 ```
