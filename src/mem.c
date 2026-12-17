@@ -350,6 +350,7 @@ static int nova_env_index_rebuild(NovaEnv* env) {
     if (!index) return 0;
     uint32_t mask = (uint32_t)(capacity - 1);
     for (int i = 0; i < env->count; i++) {
+        if (env->name_lens[i] < 0) continue; /* 바이트코드가 미리 잡아 둔 칸 (아직 대입 전 = 안 보임) */
         uint32_t slot = nova_env_hash_name(env->names[i], env->name_lens[i]) & mask;
         while (index[slot] != 0) slot = (slot + 1) & mask;
         index[slot] = i + 1;
@@ -563,6 +564,106 @@ int nova_env_push_owned(NovaEnv* env, const NovaStmt* owner, const char* name, i
     env->count++;
     nova_env_index_add(env, env->count - 1);
     return 1;
+}
+
+/* 바이트코드(vm)용: 함수의 지역 변수 칸을 미리 잡아 둔다. 칸 번호가 고정되어 배열에서 바로 꺼낼 수 있다.
+   대입하기 전에는 이름 길이를 음수(-1 - 길이)로 두어 이름으로 찾을 때 안 보이게 한다
+   (대입 전에 읽으면 바깥 변수를 읽는 원래 동작 그대로). 이름은 owner(함수 선언)가 가진 것을 빌린다.
+   빌린 이름이 맨 앞에 연달아 있어야 해서 그렇게 못 하면 0 을 돌려준다 (그럼 원래 실행기로 돈다) */
+int nova_env_push_hidden(NovaEnv* env, const NovaStmt* owner, char* const* names, const int* lens, int n) {
+    if (!env || !owner || n < 0) return 0;
+    if (env->borrowed_names != env->count) return 0;
+    if (env->names_owner && env->names_owner != owner) {
+        if (env->count != 0) return 0;
+        const NovaStmt* old_owner = env->names_owner;
+        env->names_owner = NULL;
+        nova_func_decl_release(old_owner);
+    }
+    if (env->count > INT_MAX - n) return 0;
+    int need = env->count + n;
+    if (need > env->capacity) {
+        int next_cap = env->capacity > 0 ? env->capacity : 8;
+        while (next_cap < need) {
+            if (next_cap > INT_MAX / 2) return 0;
+            next_cap *= 2;
+        }
+        char** next_names = (char**)realloc(env->names, sizeof(char*) * (size_t)next_cap);
+        if (!next_names) return 0;
+        env->names = next_names;
+        int* next_name_lens = (int*)realloc(env->name_lens, sizeof(int) * (size_t)next_cap);
+        if (!next_name_lens) return 0;
+        env->name_lens = next_name_lens;
+        NovaValue* next_vals = (NovaValue*)realloc(env->values, sizeof(NovaValue) * (size_t)next_cap);
+        if (!next_vals) return 0;
+        env->values = next_vals;
+        env->capacity = next_cap;
+    }
+    if (!env->names_owner) {
+        nova_func_decl_retain(owner);
+        env->names_owner = owner;
+    }
+    for (int i = 0; i < n; i++) {
+        env->names[env->count] = names[i];
+        env->name_lens[env->count] = -1 - lens[i];
+        env->values[env->count] = nova_val_none();
+        env->count++;
+        env->borrowed_names++;
+    }
+    return 1;
+}
+
+/* 바이트코드 함수끼리 부를 때: 빈 env 에 매개변수 값(가져감, 칸은 None 이 됨)과 숨은 지역 칸을 한 번에 넣는다.
+   이름은 owner 가 가진 것을 빌린다 (같은 이름이 없다는 것은 컴파일할 때 확인함). 실패하면 0 (아무것도 안 바꿈) */
+int nova_env_push_frame(NovaEnv* env, const NovaStmt* owner, char* const* names, const int* lens,
+                        NovaValue* vals, int nvals, int nhidden) {
+    if (!env || !owner || env->count != 0 || nvals < 0 || nhidden < 0 || nvals > INT_MAX - nhidden) return 0;
+    int need = nvals + nhidden;
+    if (need > env->capacity) {
+        int next_cap = env->capacity > 0 ? env->capacity : 8;
+        while (next_cap < need) {
+            if (next_cap > INT_MAX / 2) return 0;
+            next_cap *= 2;
+        }
+        char** next_names = (char**)realloc(env->names, sizeof(char*) * (size_t)next_cap);
+        if (!next_names) return 0;
+        env->names = next_names;
+        int* next_name_lens = (int*)realloc(env->name_lens, sizeof(int) * (size_t)next_cap);
+        if (!next_name_lens) return 0;
+        env->name_lens = next_name_lens;
+        NovaValue* next_vals = (NovaValue*)realloc(env->values, sizeof(NovaValue) * (size_t)next_cap);
+        if (!next_vals) return 0;
+        env->values = next_vals;
+        env->capacity = next_cap;
+    }
+    if (env->names_owner != owner) {
+        const NovaStmt* old_owner = env->names_owner;
+        nova_func_decl_retain(owner);
+        env->names_owner = owner;
+        if (old_owner) nova_func_decl_release(old_owner);
+    }
+    for (int i = 0; i < nvals; i++) {
+        env->names[i] = names[i];
+        env->name_lens[i] = lens[i];
+        env->values[i] = vals[i];
+        vals[i].kind = VAL_NONE;
+    }
+    for (int i = nvals; i < need; i++) {
+        env->names[i] = names[i];
+        env->name_lens[i] = -1 - lens[i];
+        env->values[i] = nova_val_none();
+    }
+    env->count = need;
+    env->borrowed_names = need;
+    nova_env_index_disable(env);
+    if (need >= NOVA_ENV_INDEX_THRESHOLD && !nova_env_index_rebuild(env)) nova_env_index_disable(env);
+    return 1;
+}
+
+/* 미리 잡아 둔 칸에 처음 대입할 때: 이름으로도 찾을 수 있게 한다 */
+void nova_env_reveal(NovaEnv* env, int slot) {
+    if (!env || slot < 0 || slot >= env->count || env->name_lens[slot] >= 0) return;
+    env->name_lens[slot] = -1 - env->name_lens[slot];
+    nova_env_index_add(env, slot);
 }
 
 void nova_env_recycle(NovaEnv* env) {

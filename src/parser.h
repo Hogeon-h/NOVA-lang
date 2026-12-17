@@ -225,6 +225,7 @@ struct NovaStmt {
         struct {
             NovaExpr* condition;
             NovaStmt* body; /* STMT_BLOCK */
+            void* vm_chunk; /* 함수 밖에서 돌 때 만든 바이트코드 (eval.c 의 vm). NULL = 아직, 1 = 못 만듦 */
         } while_stmt;
         struct {
             const char* var_start;
@@ -235,6 +236,7 @@ struct NovaStmt {
             int* more_lens;
             int more_count;
             int slot_hint;    /* 반복 변수 칸 기억 (assign.slot_hint 와 같은 방식) */
+            void* vm_chunk;   /* while_stmt.vm_chunk 와 같음 */
         } for_stmt;
         struct {
             const char* var_start;
@@ -257,6 +259,7 @@ struct NovaStmt {
             const char* kwarg_name;
             int kwarg_len;
             NovaStmt* body; /* STMT_BLOCK */
+            void* vm_chunk;  /* 처음 부를 때 만든 바이트코드 (eval.c 의 vm). NULL = 아직, 1 = 못 만듦 */
         } func_def;
         struct {
             const char* name_start;
@@ -320,5 +323,8 @@ void nova_retain_expr(NovaExpr* expr);
 void nova_free_expr(NovaExpr* expr);
 void nova_free_program(NovaProgram* program);
 void nova_print_program(const NovaProgram* program, int indent);
+
+/* eval.c 의 바이트코드 해제 (함수 선언을 지울 때) */
+void nova_vm_chunk_free(void* chunk);
 
 #endif

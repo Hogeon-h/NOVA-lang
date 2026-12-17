@@ -43,6 +43,10 @@ void nova_env_try_break_cycle(NovaEnv* env);
 int nova_env_push_owned(NovaEnv* env, const NovaStmt* owner, const char* name, int len, NovaValue value);
 /* 아무도 붙잡지 않은 env(ref_count == 1)를 비우되 배열은 남겨 둔다 → 다음 호출이 그대로 다시 쓴다 */
 void nova_env_recycle(NovaEnv* env);
+int nova_env_push_hidden(NovaEnv* env, const NovaStmt* owner, char* const* names, const int* lens, int n);
+void nova_env_reveal(NovaEnv* env, int slot);
+int nova_env_push_frame(NovaEnv* env, const NovaStmt* owner, char* const* names, const int* lens,
+                        NovaValue* vals, int nvals, int nhidden);
 /* nova_env_recycle 한 env 를 새 부모 아래에서 다시 쓴다 */
 void nova_env_reuse(NovaEnv* env, NovaEnv* parent);
 
