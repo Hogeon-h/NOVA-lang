@@ -134,6 +134,73 @@ int main(void) {
         goto cleanup;
     }
 
+    /* 손잡이로 부르기 (nova_host_get_func / call_cached / call_numbers) */
+    {
+        NovaEvaluator h;
+        nova_evaluator_init(&h);
+        NovaHostFunc* f = NULL;
+        NovaHostFunc* g = NULL;
+        int hok = 0;
+        if (!nova_host_eval_string(&h, "make speed(a, b):\n    return a * 10 + b\nmake label(x):\n    return f'#{x}'\nmake spin():\n    while True:\n        pass\n")) {
+            fprintf(stderr, "cached: setup failed\n");
+            goto hdone;
+        }
+        if (nova_host_get_func(&h, "no_such_fn") != NULL) {
+            fprintf(stderr, "cached: missing function returned a handle\n");
+            goto hdone;
+        }
+        f = nova_host_get_func(&h, "speed");
+        g = nova_host_get_func(&h, "label");
+        if (!f || !g) {
+            fprintf(stderr, "cached: handle lookup failed\n");
+            goto hdone;
+        }
+        double nums[2] = {3, 4}, out = 0;
+        for (int i = 0; i < 1000; i++) {
+            if (!nova_host_call_numbers(&h, f, 2, nums, &out) || out != 34) {
+                fprintf(stderr, "cached: numbers call wrong (%g)\n", out);
+                goto hdone;
+            }
+        }
+        NovaValue arg = nova_val_number(7), res;
+        if (!nova_host_call_cached(&h, g, 1, &arg, &res) || res.kind != VAL_STRING ||
+            strcmp(res.as.string_val.chars, "#7") != 0) {
+            fprintf(stderr, "cached: string result wrong\n");
+            goto hdone;
+        }
+        nova_free_value(&res);
+        /* 함수를 다시 정의하면 손잡이도 새 함수를 부른다 */
+        if (!nova_host_eval_string(&h, "make speed(a, b):\n    return a - b\n") ||
+            !nova_host_call_numbers(&h, f, 2, nums, &out) || out != -1) {
+            fprintf(stderr, "cached: redefined function not followed (%g)\n", out);
+            goto hdone;
+        }
+        /* 인자 수가 틀리면 오류 (0), 다음 호출은 다시 된다 */
+        if (nova_host_call_numbers(&h, f, 1, nums, &out)) {
+            fprintf(stderr, "cached: wrong arity accepted\n");
+            goto hdone;
+        }
+        if (!nova_host_call_numbers(&h, f, 2, nums, &out) || out != -1) {
+            fprintf(stderr, "cached: call after error failed\n");
+            goto hdone;
+        }
+        /* 단계 한도는 손잡이 호출에도 걸린다 */
+        NovaHostFunc* sp = nova_host_get_func(&h, "spin");
+        nova_host_set_step_limit(&h, 10000);
+        int spun = sp ? nova_host_call_cached(&h, sp, 0, NULL, NULL) : 1;
+        nova_host_func_free(sp);
+        if (spun || !h.aborted) {
+            fprintf(stderr, "cached: step limit not applied\n");
+            goto hdone;
+        }
+        hok = 1;
+    hdone:
+        nova_host_func_free(f);
+        nova_host_func_free(g);
+        nova_evaluator_free(&h);
+        if (!hok) goto cleanup;
+    }
+
     ok = 1;
 
 cleanup:

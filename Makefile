@@ -9,17 +9,26 @@ HOST_TEST_BIN := nova_host_test_asan
 THREAD_TEST_BIN := nova_thread_test_tsan
 BENCH_BIN := nova_bench
 
-.PHONY: all asan test host-test thread-test regress spec-test benchmark clean
+.PHONY: all asan asan-novm vm-diff test host-test thread-test regress spec-test benchmark clean
 
 all: $(TARGET)
 
-$(TARGET): $(SRCS)
-	$(CC) $(CFLAGS) $(SRCS) $(LDFLAGS) -o $(TARGET)
+# 실행 파일은 최적화해서 만든다 (-O2 없으면 몇 배 느림)
+$(TARGET): $(SRCS) src/*.h
+	$(CC) $(CFLAGS) -O2 $(SRCS) $(LDFLAGS) -o $(TARGET)
 
 asan: $(SRCS)
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -g $(SRCS) $(LDFLAGS) -o $(ASAN_BIN)
 
-test: asan host-test regress spec-test
+# 바이트코드를 끈 판 (vm-diff 비교용: 원래 실행기만)
+asan-novm: $(SRCS)
+	$(CC) $(CFLAGS) -DNOVA_NO_VM -fsanitize=address,undefined -g $(SRCS) $(LDFLAGS) -o $(ASAN_BIN)_novm
+
+# 바이트코드 판과 원래 실행기 판의 결과가 같은지
+vm-diff: asan asan-novm
+	python3 tests/vm_diff.py ./$(ASAN_BIN) ./$(ASAN_BIN)_novm
+
+test: asan host-test regress spec-test vm-diff
 	@set -e
 	@TMP_DIR=$$(mktemp -d); \
 	trap 'rm -rf "$$TMP_DIR"' EXIT; \
@@ -60,8 +69,8 @@ spec-test: asan
 benchmark: $(BENCH_BIN)
 	python3 benchmarks/run.py --nova ./$(BENCH_BIN)
 
-$(BENCH_BIN): $(SRCS)
+$(BENCH_BIN): $(SRCS) src/*.h
 	$(CC) $(CFLAGS) -O2 $(SRCS) $(LDFLAGS) -o $(BENCH_BIN)
 
 clean:
-	rm -f $(TARGET) $(ASAN_BIN) $(HOST_TEST_BIN) $(THREAD_TEST_BIN) $(BENCH_BIN)
+	rm -f $(TARGET) $(ASAN_BIN) $(ASAN_BIN)_novm $(HOST_TEST_BIN) $(THREAD_TEST_BIN) $(BENCH_BIN)

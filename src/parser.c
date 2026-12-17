@@ -3119,6 +3119,7 @@ void nova_free_stmt(NovaStmt* stmt) {
             break;
         }
         case STMT_WHILE:
+            nova_vm_chunk_free(stmt->as.while_stmt.vm_chunk);
             free_expr(stmt->as.while_stmt.condition);
             nova_free_stmt(stmt->as.while_stmt.body);
             break;
@@ -3126,6 +3127,7 @@ void nova_free_stmt(NovaStmt* stmt) {
             free((void*)stmt->as.for_stmt.var_start);
             stmt->as.for_stmt.var_start = NULL;
             stmt->as.for_stmt.var_length = 0;
+            nova_vm_chunk_free(stmt->as.for_stmt.vm_chunk);
             free_expr(stmt->as.for_stmt.iterable);
             nova_free_stmt(stmt->as.for_stmt.body);
             for (int i = 0; i < stmt->as.for_stmt.more_count; i++) free((void*)stmt->as.for_stmt.more_vars[i]);
@@ -3191,6 +3193,8 @@ void nova_free_stmt(NovaStmt* stmt) {
             free(stmt->as.func_def.default_values);
             free((void*)stmt->as.func_def.vararg_name);
             free((void*)stmt->as.func_def.kwarg_name);
+            nova_vm_chunk_free(stmt->as.func_def.vm_chunk);
+            stmt->as.func_def.vm_chunk = NULL;
             nova_free_stmt(stmt->as.func_def.body);
             break;
         case STMT_CLASS_DEF:
