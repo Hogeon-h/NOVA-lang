@@ -41,6 +41,22 @@ int nova_format_number(double v, char* buf, size_t cap) {
     if (isinf(v)) return snprintf(buf, cap, v < 0 ? "-inf" : "inf");
     if (v == 0.0) return snprintf(buf, cap, "0"); /* -0 도 0 */
     if (v == trunc(v) && fabs(v) < 1e16) {
+        /* 빠른 길: 정수는 직접 숫자로 (snprintf("%.0f") 와 같은 글자, str(i) · 출력이 자주 지나간다) */
+        if (cap >= 24) {
+            long long n = (long long)v;
+            unsigned long long u = n < 0 ? 0ULL - (unsigned long long)n : (unsigned long long)n;
+            char tmp[24];
+            int k = 0;
+            do {
+                tmp[k++] = (char)('0' + (int)(u % 10));
+                u /= 10;
+            } while (u);
+            int len = 0;
+            if (n < 0) buf[len++] = '-';
+            while (k) buf[len++] = tmp[--k];
+            buf[len] = '\0';
+            return len;
+        }
         return snprintf(buf, cap, "%.0f", v);
     }
     /* 되돌렸을 때 같은 값이 나오는 가장 짧은 자리수 (15 → 17) */
