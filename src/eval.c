@@ -2367,6 +2367,8 @@ static void call_env_finish(NovaEvaluator* eval, NovaEnv* env) {
             return;
         }
     }
+    /* 아직 누가 붙잡고 있으면: 그게 이 env 안에 담긴 클로저뿐인지 (리스트 · dict · 객체 안 포함) 한 번 본다 */
+    if (env->ref_count > 1 && !env->is_evaluator_root) nova_env_try_break_cycle_deep(env);
     nova_env_release(env);
 }
 

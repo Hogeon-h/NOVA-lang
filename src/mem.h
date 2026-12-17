@@ -37,6 +37,7 @@ void nova_func_decl_retain(const NovaStmt* decl);
 void nova_func_decl_release(const NovaStmt* decl);
 
 void nova_env_try_break_cycle(NovaEnv* env);
+void nova_env_try_break_cycle_deep(NovaEnv* env);
 
 /* 함수 호출용: value 의 소유권을 넘겨받아 env 에 넣는다 (복사 안 함). 실패해도 value 는 해제된다.
    owner 가 있으면 이름 문자열을 복사하지 않고 owner(함수 선언 AST)에서 빌려 쓴다 */

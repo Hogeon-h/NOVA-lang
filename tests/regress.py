@@ -186,6 +186,10 @@ t("fstring_nesting_too_deep", 'x = 1\nprint(f"{' + '(' * 400 + 'x' + ')' * 400 +
 t("elif_chain_limit", 'x = 5\nif x == 0:\n    print(0)\n' + ''.join(f'elif x == {i}:\n    print({i})\n' for i in range(1, 1200)), None, "Too many elif branches")
 t("elif_chain_ok", 'x = 950\nif x == 0:\n    print(0)\n' + ''.join(f'elif x == {i}:\n    print({i})\n' for i in range(1, 990)), "950")
 
+# 0.6.0: 함수 안에서 리스트 · dict · 객체에 담은 클로저는 함수가 끝나면 풀린다 (LSan 이 누수를 잡음)
+t("closure_in_list_freed", 'make f():\n    fs = []\n    for i in range(3):\n        push(fs, lambda: i)\n    return fs[1]()\nprint(f())', "1")
+t("closure_in_dict_obj_freed", 'class A:\n    pass\nmake g():\n    acc = {"h": [lambda: acc]}\n    a = A()\n    a.cb = lambda: a\n    return len(acc)\nprint(g())', "1")
+
 fails = 0
 for name, code, expect, err, args, err_count in T:
     p = os.path.join(TMP, f"{name}.nova")
