@@ -48,6 +48,7 @@ static NovaValue eval_expr(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
 static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt);
 static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt);
 static NOVA_NOINLINE NovaExecResult exec_for_lazy_range(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt, const NovaExpr* call);
+static NOVA_NOINLINE NovaExecResult exec_assign(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt);
 static int call_has_named_args(const NovaExpr* call);
 static void nova_exec_import(NovaEvaluator* eval, const char* path, int line);
 static int env_has_const(const NovaEnv* env, const char* name, int len);
@@ -227,6 +228,16 @@ static int env_is_declared_global(const NovaEnv* env, const char* name, int len)
 
 /* Python 과 같은 나머지: 결과 부호가 나누는 수를 따른다 (-7 % 3 == 2). 각도 · 랩 순환 계산용 */
 static double nova_mod(double a, double b) {
+    /* 빠른 길: 둘 다 2^53 보다 작은 정수면 정수 나머지로 (fmod 와 결과가 같다, 0 의 부호까지) */
+    if (fabs(a) < 9007199254740992.0 && fabs(b) < 9007199254740992.0) {
+        long long ia = (long long)a, ib = (long long)b;
+        if ((double)ia == a && (double)ib == b && ib != 0) {
+            long long ir = ia % ib;
+            if (ir == 0) return copysign(0.0, a);
+            if ((ir < 0) != (ib < 0)) ir += ib;
+            return (double)ir;
+        }
+    }
     double r = fmod(a, b);
     if (r != 0.0 && ((r < 0.0) != (b < 0.0))) r += b;
     return r;
@@ -295,6 +306,10 @@ static NovaEnv* resolve_target_env_for_name(const NovaEvaluator* eval, NovaEnv* 
 static NovaValue string_unescape_val(const char* src, int len) {
     if (!src || len <= 0) {
         return nova_val_string_n("", 0);
+    }
+    /* 빠른 길: 백슬래시가 없으면 그대로 복사 */
+    if (!memchr(src, '\\', (size_t)len)) {
+        return nova_val_string_n(src, len);
     }
 
     char* buf = (char*)malloc((size_t)len + 1);
@@ -1068,6 +1083,78 @@ static void env_set_local(NovaEnv* env, const char* name, int len, NovaValue val
     nova_env_index_add(env, env->count - 1);
 }
 
+/* 이 env 에서 이름의 칸 번호를 찾는다. *hint 는 AST 노드에 둔 기억(지난번 칸 번호 + 1, 0 = 모름).
+   기억한 칸의 이름이 맞을 때만 쓰고 아니면 원래대로 찾으므로 결과는 nova_env_find_name 과 같다
+   (한 env 안에서 이름은 겹치지 않는다) */
+static inline int env_find_local_hint(const NovaEnv* env, const char* name, int len, int* hint) {
+    int h = *hint - 1;
+    if (h >= 0 && h < env->count && env->name_lens[h] == len) {
+        /* 변수 이름은 짧아서 memcmp 호출보다 직접 비교가 빠르다 */
+        const char* a = env->names[h];
+        int i = 0;
+        while (i < len && a[i] == name[i]) i++;
+        if (i == len) return h;
+    }
+    int idx = nova_env_find_name(env, name, len);
+    if (idx >= 0) *hint = idx + 1;
+    return idx;
+}
+
+/* env_set_local 과 같지만 값을 복사하지 않고 가져간다 (*value 는 None 이 된다).
+   식의 결과는 원래 임시 값이라 복사 → 원본 해제를 건너뛸 수 있다 (문자열이면 malloc · free 한 번씩 덜 함) */
+static void env_set_local_take(NovaEnv* env, const char* name, int len, NovaValue* value, int* hint) {
+    if (!env || !name || len < 0) {
+        nova_free_value(value);
+        return;
+    }
+    int idx = env_find_local_hint(env, name, len, hint);
+    if (idx >= 0) {
+        NovaValue old = env->values[idx];
+        env->values[idx] = *value;
+        value->kind = VAL_NONE;
+        nova_free_value(&old);
+        return;
+    }
+    env_set_local(env, name, len, *value);
+    nova_free_value(value);
+}
+
+/* 반복 변수에 숫자 넣기 (for i in range): 칸을 기억해 두고 바로 덮어쓴다 */
+static void env_set_number_hint(NovaEnv* env, const char* name, int len, int* hint, double n) {
+    int idx = (env && name && len >= 0) ? env_find_local_hint(env, name, len, hint) : -1;
+    if (idx >= 0) {
+        NovaValue old = env->values[idx];
+        env->values[idx] = nova_val_number(n);
+        nova_free_value(&old);
+        return;
+    }
+    env_set_local(env, name, len, nova_val_number(n));
+}
+
+/* 문자열 값 뒤에 붙이기 (그 값의 버퍼를 늘려서). s += t 는 round_up = 1: 버퍼 크기를 2 의 거듭제곱으로 맞춰 두면
+   다음에 붙일 때 같은 크기를 다시 요청하게 되어 realloc 이 대부분 제자리에서 끝난다 (반복해 붙여도 매번 전체 복사 안 함).
+   실패하면 0 (칸은 그대로) */
+static int string_append_in_place(NovaValue* slot, const char* b, int b_len, int round_up) {
+    int a_len = slot->as.string_val.length;
+    if (a_len < 0) a_len = 0;
+    if (b_len < 0) b_len = 0;
+    long total_long = (long)a_len + (long)b_len;
+    if (total_long > INT_MAX - 1) return 0;
+    size_t need = (size_t)total_long + 1;
+    size_t cap = need;
+    if (round_up && cap > 32) {
+        cap = 64;
+        while (cap < need) cap <<= 1;
+    }
+    char* buf = (char*)realloc(slot->as.string_val.chars, cap);
+    if (!buf) return 0;
+    if (b_len > 0 && b) memcpy(buf + a_len, b, (size_t)b_len);
+    buf[total_long] = '\0';
+    slot->as.string_val.chars = buf;
+    slot->as.string_val.length = (int)total_long;
+    return 1;
+}
+
 static int env_get_raw(const NovaEnv* env, const char* name, int len, NovaValue* out) {
     if (!env || !name || len < 0 || !out) return 0;
     const NovaEnv* cur = env;
@@ -1095,10 +1182,10 @@ static int env_get_in_eval(const NovaEvaluator* eval, const NovaEnv* env,
 /* 변수 읽기 (env_get_in_eval 과 결과가 같다). 이름을 지난번에 찾은 자리(몇 번째 env 의 몇 번 칸)를
    식 노드에 기억해 두고, 다음에는 그 자리부터 확인한다. 기억한 자리보다 가까운 env 에 같은 이름이 생겼거나
    칸의 이름이 다르면 기억을 버리고 처음부터 찾으므로 결과는 항상 원래 방식과 같다 */
-static int env_get_var_cached(const NovaEvaluator* eval, const NovaEnv* env, NovaExpr* expr, NovaValue* out) {
+static const NovaValue* env_lookup_var_cached(const NovaEvaluator* eval, const NovaEnv* env, NovaExpr* expr) {
     const char* nm = expr->as.ident.start;
     int nl = expr->as.ident.length;
-    if (!env || !nm || nl < 0) return 0;
+    if (!env || !nm || nl < 0) return NULL;
     const NovaEnv* start = env;
     if (env->global_count > 0 && eval->globals && env != eval->globals &&
         env_is_declared_global(env, nm, nl)) {
@@ -1116,8 +1203,7 @@ static int env_get_var_cached(const NovaEvaluator* eval, const NovaEnv* env, Nov
         }
         if (d == depth && cur && slot < cur->count && cur->name_lens[slot] == nl &&
             memcmp(cur->names[slot], nm, (size_t)nl) == 0) {
-            *out = nova_clone_value(cur->values[slot]);
-            return 1;
+            return &cur->values[slot];
         }
     }
     int d = 0;
@@ -1126,11 +1212,40 @@ static int env_get_var_cached(const NovaEvaluator* eval, const NovaEnv* env, Nov
         if (idx >= 0) {
             expr->as.ident.cache_depth = d;
             expr->as.ident.cache_slot = idx;
-            *out = nova_clone_value(cur->values[idx]);
-            return 1;
+            return &cur->values[idx];
         }
     }
-    return 0;
+    return NULL;
+}
+
+static int env_get_var_cached(const NovaEvaluator* eval, const NovaEnv* env, NovaExpr* expr, NovaValue* out) {
+    const NovaValue* v = env_lookup_var_cached(eval, env, expr);
+    if (!v) return 0;
+    *out = nova_clone_value(*v);
+    return 1;
+}
+
+/* 읽기만 하는 인자를 복사 없이 빌린다: 변수면 env 칸의 값을 그대로 가리키고 *tmp 는 None 으로 둔다.
+   아니면 계산해서 *tmp 에 담고 그것을 가리킨다. 다 쓰면 nova_free_value(tmp) 만 부른다.
+   빌린 값은 다른 식을 더 계산하기 전까지만 쓸 것 (식이 그 변수를 바꾸거나 env 를 늘려 칸이 옮겨질 수 있다) */
+static const NovaValue* eval_arg_borrow(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* e, NovaValue* tmp) {
+    tmp->kind = VAL_NONE;
+    if (e && e->kind == EXPR_LITERAL_NUMBER && !eval->had_error) {
+        *tmp = nova_val_number(e->as.number_val);
+        return tmp;
+    }
+    if (e && e->kind == EXPR_VAR && !eval->had_error) {
+        const NovaValue* v = env_lookup_var_cached(eval, env, (NovaExpr*)e);
+        if (v) return v;
+    }
+    *tmp = eval_expr(eval, env, e);
+    return tmp;
+}
+
+/* 계산해도 아무것도 바꾸지 않는 식 (상수 · 변수 읽기) */
+static int expr_is_pure_leaf(const NovaExpr* e) {
+    return e && (e->kind == EXPR_LITERAL_NUMBER || e->kind == EXPR_LITERAL_STRING ||
+                 e->kind == EXPR_LITERAL_BOOL || e->kind == EXPR_LITERAL_NONE || e->kind == EXPR_VAR);
 }
 
 /* eval_call 이 이름으로 바로 처리하는 내장 함수들 (아래 if 사슬과 같은 목록이어야 한다).
@@ -1904,6 +2019,12 @@ static NovaValue eval_chained_cmp(NovaEvaluator* eval, NovaEnv* env, const NovaE
     return nova_val_bool(all_true);
 }
 
+/* 이항 연산의 피연산자: 숫자 상수는 eval_expr 를 거치지 않고 바로 */
+static inline NovaValue eval_operand(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* e) {
+    if (e && e->kind == EXPR_LITERAL_NUMBER && !eval->had_error) return nova_val_number(e->as.number_val);
+    return eval_expr(eval, env, e);
+}
+
 static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr) {
     NovaTokenType op = expr->as.binary.op;
 
@@ -1924,36 +2045,67 @@ static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* 
         return eval_expr(eval, env, expr->as.binary.right);
     }
 
-    NovaValue left = eval_expr(eval, env, expr->as.binary.left);
+    NovaValue left = eval_operand(eval, env, expr->as.binary.left);
     if (eval->had_error) {
         nova_free_value(&left);
         return nova_val_none();
     }
 
-    NovaValue right = eval_expr(eval, env, expr->as.binary.right);
+    /* 오른쪽은 읽기만 하고 바로 쓰므로 변수면 복사하지 않고 빌린다 (right_tmp 만 해제) */
+    NovaValue right_tmp;
+    const NovaValue* rp = eval_arg_borrow(eval, env, expr->as.binary.right, &right_tmp);
     if (eval->had_error) {
-        nova_free_value(&right);
+        nova_free_value(&right_tmp);
         nova_free_value(&left);
         return nova_val_none();
+    }
+
+    /* 빠른 길: 숫자 + 숫자. 숫자는 해제할 것이 없어서 바로 돌려준다.
+       0 으로 나누기 같은 오류는 아래 원래 길에서 처리 */
+    if (left.kind == VAL_NUMBER && rp->kind == VAL_NUMBER) {
+        double a = left.as.number_val;
+        double b = rp->as.number_val;
+        switch (op) {
+            case TOK_PLUS:  return nova_val_number(a + b);
+            case TOK_MINUS: return nova_val_number(a - b);
+            case TOK_STAR:  return nova_val_number(a * b);
+            case TOK_SLASH:
+                if (b != 0.0) return nova_val_number(a / b);
+                break;
+            case TOK_DSLASH:
+                if (b != 0.0) return nova_val_number(floor(a / b));
+                break;
+            case TOK_PERCENT:
+                if (b != 0.0) return nova_val_number(nova_mod(a, b));
+                break;
+            /* NaN 과 비교하면 C 의 비교도 거짓 (!= 는 참) → 아래 원래 길과 같다 */
+            case TOK_LT:  return nova_val_bool(a < b);
+            case TOK_LTE: return nova_val_bool(a <= b);
+            case TOK_GT:  return nova_val_bool(a > b);
+            case TOK_GTE: return nova_val_bool(a >= b);
+            case TOK_EQ:  return nova_val_bool(a == b);
+            case TOK_NEQ: return nova_val_bool(a != b);
+            default: break;
+        }
     }
 
     NovaValue res = nova_val_none();
 
     if (op == TOK_EQ) {
-        res = nova_val_bool(values_equal(left, right));
+        res = nova_val_bool(values_equal(left, *rp));
     } else if (op == TOK_NEQ) {
-        res = nova_val_bool(!values_equal(left, right));
+        res = nova_val_bool(!values_equal(left, *rp));
     } else if (op == TOK_IN) {
-        if (right.kind == VAL_LIST) {
-            res = nova_val_bool(list_contains_value(right.as.list_val, left));
-        } else if (right.kind == VAL_DICT) {
-            res = nova_val_bool(nova_dict_find(right.as.dict_val, left) >= 0);
-        } else if (right.kind == VAL_STRING) {
+        if (rp->kind == VAL_LIST) {
+            res = nova_val_bool(list_contains_value(rp->as.list_val, left));
+        } else if (rp->kind == VAL_DICT) {
+            res = nova_val_bool(nova_dict_find(rp->as.dict_val, left) >= 0);
+        } else if (rp->kind == VAL_STRING) {
             if (left.kind != VAL_STRING) {
                 runtime_error(eval, expr->line, "'in' on a string requires a string left operand");
             } else {
                 int found = string_contains_bytes(
-                    right.as.string_val.chars, right.as.string_val.length,
+                    rp->as.string_val.chars, rp->as.string_val.length,
                     left.as.string_val.chars, left.as.string_val.length);
                 res = nova_val_bool(found);
             }
@@ -1961,9 +2113,9 @@ static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* 
             runtime_error(eval, expr->line, "'in' requires a list, dict or string on the right");
         }
     } else if (op == TOK_LT || op == TOK_LTE || op == TOK_GT || op == TOK_GTE) {
-        if (left.kind == VAL_NUMBER && right.kind == VAL_NUMBER) {
+        if (left.kind == VAL_NUMBER && rp->kind == VAL_NUMBER) {
             double a = left.as.number_val;
-            double b = right.as.number_val;
+            double b = rp->as.number_val;
             if (isnan(a) || isnan(b)) {
                 res = nova_val_bool(0);
             } else if (op == TOK_LT) res = nova_val_bool(a < b);
@@ -1973,7 +2125,7 @@ static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* 
         } else {
             /* 문자열 · 리스트도 비교 ("a" < "b", [1, 2] < [1, 3]) */
             int c = 0;
-            if (compare_sortable_values(left, right, &c)) {
+            if (compare_sortable_values(left, *rp, &c)) {
                 res = nova_val_bool(op == TOK_LT ? c < 0 : op == TOK_LTE ? c <= 0 : op == TOK_GT ? c > 0 : c >= 0);
             } else {
                 runtime_error(eval, expr->line, "Comparison requires two numbers, strings or lists");
@@ -1981,11 +2133,11 @@ static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* 
         }
     } else if (op == TOK_AMP || op == TOK_PIPE || op == TOK_SHL || op == TOK_SHR) {
         /* 비트 연산: 정수로 바꿔서 */
-        if (left.kind != VAL_NUMBER || right.kind != VAL_NUMBER ||
-            !isfinite(left.as.number_val) || !isfinite(right.as.number_val)) {
+        if (left.kind != VAL_NUMBER || rp->kind != VAL_NUMBER ||
+            !isfinite(left.as.number_val) || !isfinite(rp->as.number_val)) {
             runtime_error(eval, expr->line, "Bitwise operators require numbers");
         } else {
-            long long a = (long long)left.as.number_val, b = (long long)right.as.number_val;
+            long long a = (long long)left.as.number_val, b = (long long)rp->as.number_val;
             if ((op == TOK_SHL || op == TOK_SHR) && (b < 0 || b > 62)) {
                 runtime_error(eval, expr->line, "Shift count must be 0..62");
             } else {
@@ -1995,16 +2147,18 @@ static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* 
             }
         }
     } else if (op == TOK_PLUS) {
-        if (left.kind == VAL_NUMBER && right.kind == VAL_NUMBER) {
-            res = nova_val_number(left.as.number_val + right.as.number_val);
-        } else if (left.kind == VAL_STRING && right.kind == VAL_STRING) {
-            res = string_concat_val(left.as.string_val.chars, left.as.string_val.length,
-                                    right.as.string_val.chars, right.as.string_val.length);
-            if (res.kind != VAL_STRING) {
+        if (left.kind == VAL_NUMBER && rp->kind == VAL_NUMBER) {
+            res = nova_val_number(left.as.number_val + rp->as.number_val);
+        } else if (left.kind == VAL_STRING && rp->kind == VAL_STRING) {
+            /* 왼쪽은 이 식만 쓰는 임시 값이라 그 버퍼를 늘려 오른쪽을 붙인다 (새로 할당 · 복사 · 해제 안 함) */
+            if (string_append_in_place(&left, rp->as.string_val.chars, rp->as.string_val.length, 0)) {
+                res = left;
+                left.kind = VAL_NONE;
+            } else {
                 runtime_error(eval, expr->line, "Failed to concatenate strings");
             }
-        } else if (left.kind == VAL_LIST && right.kind == VAL_LIST) {
-            NovaList* joined = list_concat_new(left.as.list_val, right.as.list_val);
+        } else if (left.kind == VAL_LIST && rp->kind == VAL_LIST) {
+            NovaList* joined = list_concat_new(left.as.list_val, rp->as.list_val);
             if (!joined) {
                 runtime_error(eval, expr->line, "Failed to concatenate lists");
             } else {
@@ -2014,29 +2168,29 @@ static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* 
             runtime_error(eval, expr->line, "Invalid operands for '+'");
         }
     } else if (op == TOK_STAR) {
-        if (left.kind == VAL_NUMBER && right.kind == VAL_NUMBER) {
-            res = nova_val_number(left.as.number_val * right.as.number_val);
-        } else if (left.kind == VAL_LIST && right.kind == VAL_NUMBER) {
+        if (left.kind == VAL_NUMBER && rp->kind == VAL_NUMBER) {
+            res = nova_val_number(left.as.number_val * rp->as.number_val);
+        } else if (left.kind == VAL_LIST && rp->kind == VAL_NUMBER) {
             long cnt = 0;
-            if (!parse_nonneg_int_count(right.as.number_val, &cnt)) {
+            if (!parse_nonneg_int_count(rp->as.number_val, &cnt)) {
                 runtime_error(eval, expr->line, "List repetition count must be a non-negative integer");
             } else {
                 NovaList* rep = list_repeat_new(left.as.list_val, cnt);
                 if (!rep) runtime_error(eval, expr->line, "Failed to repeat list");
                 else res = nova_val_list_take(rep);
             }
-        } else if (left.kind == VAL_NUMBER && right.kind == VAL_LIST) {
+        } else if (left.kind == VAL_NUMBER && rp->kind == VAL_LIST) {
             long cnt = 0;
             if (!parse_nonneg_int_count(left.as.number_val, &cnt)) {
                 runtime_error(eval, expr->line, "List repetition count must be a non-negative integer");
             } else {
-                NovaList* rep = list_repeat_new(right.as.list_val, cnt);
+                NovaList* rep = list_repeat_new(rp->as.list_val, cnt);
                 if (!rep) runtime_error(eval, expr->line, "Failed to repeat list");
                 else res = nova_val_list_take(rep);
             }
-        } else if (left.kind == VAL_STRING && right.kind == VAL_NUMBER) {
+        } else if (left.kind == VAL_STRING && rp->kind == VAL_NUMBER) {
             long cnt = 0;
-            if (!parse_nonneg_int_count(right.as.number_val, &cnt)) {
+            if (!parse_nonneg_int_count(rp->as.number_val, &cnt)) {
                 runtime_error(eval, expr->line, "String repetition count must be a non-negative integer");
             } else {
                 res = string_repeat_val(left.as.string_val.chars, left.as.string_val.length, cnt);
@@ -2044,12 +2198,12 @@ static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* 
                     runtime_error(eval, expr->line, "Failed to repeat string");
                 }
             }
-        } else if (left.kind == VAL_NUMBER && right.kind == VAL_STRING) {
+        } else if (left.kind == VAL_NUMBER && rp->kind == VAL_STRING) {
             long cnt = 0;
             if (!parse_nonneg_int_count(left.as.number_val, &cnt)) {
                 runtime_error(eval, expr->line, "String repetition count must be a non-negative integer");
             } else {
-                res = string_repeat_val(right.as.string_val.chars, right.as.string_val.length, cnt);
+                res = string_repeat_val(rp->as.string_val.chars, rp->as.string_val.length, cnt);
                 if (res.kind != VAL_STRING) {
                     runtime_error(eval, expr->line, "Failed to repeat string");
                 }
@@ -2059,11 +2213,11 @@ static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* 
         }
     } else if (op == TOK_MINUS || op == TOK_SLASH || op == TOK_DSLASH ||
                op == TOK_PERCENT || op == TOK_CARET) {
-        if (left.kind != VAL_NUMBER || right.kind != VAL_NUMBER) {
+        if (left.kind != VAL_NUMBER || rp->kind != VAL_NUMBER) {
             runtime_error(eval, expr->line, "Arithmetic operator requires numbers");
         } else {
             double a = left.as.number_val;
-            double b = right.as.number_val;
+            double b = rp->as.number_val;
             if (op == TOK_MINUS) {
                 res = nova_val_number(a - b);
             } else if (op == TOK_SLASH) {
@@ -2084,7 +2238,7 @@ static NovaValue eval_binary(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* 
     }
 
     nova_free_value(&left);
-    nova_free_value(&right);
+    nova_free_value(&right_tmp);
     return res;
 }
 
@@ -2978,12 +3132,13 @@ static NovaValue eval_call_with_expansions(NovaEvaluator* eval, NovaEnv* env,
 
 /* 내장 함수 이름 비교 사슬. 따로 떼어 두면 사용자 함수 호출마다 eval_call 의 큰 스택 프레임을 쓰지 않아서
    깊은 재귀에 쓸 스택이 늘어난다. 처리하면 *handled = 1 */
+/* 아래 이름 비교는 길이를 먼저 확인하므로 strncmp 대신 memcmp (상수 길이라 컴파일러가 함수 호출 없이 비교한다) */
 static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr, int* handled) {
     *handled = 1;
     /* Built-in: print(...) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 5 &&
-        strncmp(expr->as.call.callee->as.ident.start, "print", 5) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "print", 5) == 0) {
         /* 인자를 전부 계산한 뒤에 출력 (중간에 오류가 나면 아무것도 안 찍는다, Python 과 같음) */
         int n = expr->as.call.arg_count;
         NovaValue* vals = n > 0 ? (NovaValue*)calloc((size_t)n, sizeof(NovaValue)) : NULL;
@@ -3014,7 +3169,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: type(val) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 4 &&
-        strncmp(expr->as.call.callee->as.ident.start, "type", 4) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "type", 4) == 0) {
         if (expr->as.call.arg_count != 1) {
             runtime_error(eval, expr->line, "type() takes 1 argument");
             return nova_val_none();
@@ -3033,7 +3188,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: str(val) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 3 &&
-        strncmp(expr->as.call.callee->as.ident.start, "str", 3) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "str", 3) == 0) {
         if (expr->as.call.arg_count != 1) {
             runtime_error(eval, expr->line, "str() takes 1 argument");
             return nova_val_none();
@@ -3059,7 +3214,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: num(val) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 3 &&
-        strncmp(expr->as.call.callee->as.ident.start, "num", 3) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "num", 3) == 0) {
         if (expr->as.call.arg_count != 1) {
             runtime_error(eval, expr->line, "num() takes 1 argument");
             return nova_val_none();
@@ -3106,7 +3261,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: reverse(list_or_str) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 7 &&
-        strncmp(expr->as.call.callee->as.ident.start, "reverse", 7) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "reverse", 7) == 0) {
         if (expr->as.call.arg_count != 1) {
             runtime_error(eval, expr->line, "reverse() takes 1 argument");
             return nova_val_none();
@@ -3139,7 +3294,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: unique(list) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 6 &&
-        strncmp(expr->as.call.callee->as.ident.start, "unique", 6) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "unique", 6) == 0) {
         if (expr->as.call.arg_count != 1) {
             runtime_error(eval, expr->line, "unique() takes 1 argument");
             return nova_val_none();
@@ -3168,8 +3323,8 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     if (expr->as.call.callee->kind == EXPR_VAR) {
         const char* nm = expr->as.call.callee->as.ident.start;
         int nl = expr->as.call.callee->as.ident.length;
-        int which = (nl == 6 && strncmp(nm, "sorted", 6) == 0) ? 1 : (nl == 4 && strncmp(nm, "sort", 4) == 0) ? 2
-                  : (nl == 3 && strncmp(nm, "min", 3) == 0) ? 3 : (nl == 3 && strncmp(nm, "max", 3) == 0) ? 4 : 0;
+        int which = (nl == 6 && memcmp(nm, "sorted", 6) == 0) ? 1 : (nl == 4 && memcmp(nm, "sort", 4) == 0) ? 2
+                  : (nl == 3 && memcmp(nm, "min", 3) == 0) ? 3 : (nl == 3 && memcmp(nm, "max", 3) == 0) ? 4 : 0;
         if (which) {
             static const char* names[] = {"", "sorted", "sort", "min", "max"};
             NovaValue keyfn = nova_val_none();
@@ -3254,7 +3409,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: sort(list) [CoW] */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 4 &&
-        strncmp(expr->as.call.callee->as.ident.start, "sort", 4) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "sort", 4) == 0) {
         if (expr->as.call.arg_count != 1) {
             runtime_error(eval, expr->line, "sort() takes 1 argument");
             return nova_val_none();
@@ -3283,7 +3438,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: sorted(list) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 6 &&
-        strncmp(expr->as.call.callee->as.ident.start, "sorted", 6) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "sorted", 6) == 0) {
         if (expr->as.call.arg_count != 1) {
             runtime_error(eval, expr->line, "sorted() takes 1 argument");
             return nova_val_none();
@@ -3313,15 +3468,15 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: abs(n) / floor(n) / ceil(n) / round(n) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         ((expr->as.call.callee->as.ident.length == 3 &&
-          strncmp(expr->as.call.callee->as.ident.start, "abs", 3) == 0) ||
+          memcmp(expr->as.call.callee->as.ident.start, "abs", 3) == 0) ||
          (expr->as.call.callee->as.ident.length == 5 &&
-          (strncmp(expr->as.call.callee->as.ident.start, "floor", 5) == 0 ||
-           strncmp(expr->as.call.callee->as.ident.start, "round", 5) == 0)) ||
+          (memcmp(expr->as.call.callee->as.ident.start, "floor", 5) == 0 ||
+           memcmp(expr->as.call.callee->as.ident.start, "round", 5) == 0)) ||
          (expr->as.call.callee->as.ident.length == 4 &&
-          strncmp(expr->as.call.callee->as.ident.start, "ceil", 4) == 0))) {
+          memcmp(expr->as.call.callee->as.ident.start, "ceil", 4) == 0))) {
         const char* name = expr->as.call.callee->as.ident.start;
         int len = expr->as.call.callee->as.ident.length;
-        int is_round = (len == 5 && strncmp(name, "round", 5) == 0);
+        int is_round = (len == 5 && memcmp(name, "round", 5) == 0);
         if (!(expr->as.call.arg_count == 1 || (is_round && expr->as.call.arg_count == 2))) {
             runtime_error(eval, expr->line, is_round ? "round() takes 1 or 2 arguments"
                                                      : "Math function takes 1 argument");
@@ -3352,11 +3507,11 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
             runtime_error(eval, expr->line, "Math function requires a number");
         } else {
             double x = target.as.number_val;
-            if (len == 3 && strncmp(name, "abs", 3) == 0) {
+            if (len == 3 && memcmp(name, "abs", 3) == 0) {
                 res = nova_val_number(fabs(x));
-            } else if (len == 5 && strncmp(name, "floor", 5) == 0) {
+            } else if (len == 5 && memcmp(name, "floor", 5) == 0) {
                 res = nova_val_number(floor(x));
-            } else if (len == 4 && strncmp(name, "ceil", 4) == 0) {
+            } else if (len == 4 && memcmp(name, "ceil", 4) == 0) {
                 res = nova_val_number(ceil(x));
             } else if (digits > 0) {
                 double scale = pow(10.0, digits);
@@ -3372,7 +3527,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: count(list_or_str, needle[, start[, end]]) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 5 &&
-        strncmp(expr->as.call.callee->as.ident.start, "count", 5) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "count", 5) == 0) {
         int argc = expr->as.call.arg_count;
         if (argc < 2 || argc > 4) {
             runtime_error(eval, expr->line, "count() takes 2 to 4 arguments");
@@ -3440,7 +3595,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: find(list_or_str, needle[, start[, end]]) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 4 &&
-        strncmp(expr->as.call.callee->as.ident.start, "find", 4) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "find", 4) == 0) {
         int argc = expr->as.call.arg_count;
         if (argc < 2 || argc > 4) {
             runtime_error(eval, expr->line, "find() takes 2 to 4 arguments");
@@ -3510,7 +3665,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: repeat(str, count) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 6 &&
-        strncmp(expr->as.call.callee->as.ident.start, "repeat", 6) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "repeat", 6) == 0) {
         if (expr->as.call.arg_count != 2) {
             runtime_error(eval, expr->line, "repeat() takes 2 arguments");
             return nova_val_none();
@@ -3550,7 +3705,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: sum(list) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 3 &&
-        strncmp(expr->as.call.callee->as.ident.start, "sum", 3) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "sum", 3) == 0) {
         if (expr->as.call.arg_count != 1) {
             runtime_error(eval, expr->line, "sum() takes 1 argument");
             return nova_val_none();
@@ -3586,9 +3741,9 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: min(list) / max(list) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 3 &&
-        (strncmp(expr->as.call.callee->as.ident.start, "min", 3) == 0 ||
-         strncmp(expr->as.call.callee->as.ident.start, "max", 3) == 0)) {
-        int is_min = (strncmp(expr->as.call.callee->as.ident.start, "min", 3) == 0);
+        (memcmp(expr->as.call.callee->as.ident.start, "min", 3) == 0 ||
+         memcmp(expr->as.call.callee->as.ident.start, "max", 3) == 0)) {
+        int is_min = (memcmp(expr->as.call.callee->as.ident.start, "min", 3) == 0);
         if (expr->as.call.arg_count != 1) {
             runtime_error(eval, expr->line, is_min ? "min() takes 1 argument" : "max() takes 1 argument");
             return nova_val_none();
@@ -3632,14 +3787,15 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: len(target) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 3 &&
-        strncmp(expr->as.call.callee->as.ident.start, "len", 3) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "len", 3) == 0) {
         if (expr->as.call.arg_count != 1) {
             runtime_error(eval, expr->line, "len() takes exactly 1 argument");
             return nova_val_none();
         }
-        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        NovaValue target_tmp; /* 길이만 보므로 변수면 빌린다 */
+        NovaValue target = *eval_arg_borrow(eval, env, expr->as.call.args[0], &target_tmp);
         if (eval->had_error) {
-            nova_free_value(&target);
+            nova_free_value(&target_tmp);
             return nova_val_none();
         }
         NovaValue res = nova_val_none();
@@ -3652,14 +3808,14 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         } else {
             runtime_error(eval, expr->line, "len() requires a list, dict or string");
         }
-        nova_free_value(&target);
+        nova_free_value(&target_tmp);
         return res;
     }
 
     /* Built-in: push(list, value) [CoW] */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 4 &&
-        strncmp(expr->as.call.callee->as.ident.start, "push", 4) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "push", 4) == 0) {
         if (expr->as.call.arg_count != 2) {
             runtime_error(eval, expr->line, "push() takes exactly 2 arguments");
             return nova_val_none();
@@ -3696,7 +3852,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: pop(list) [CoW] */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 3 &&
-        strncmp(expr->as.call.callee->as.ident.start, "pop", 3) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "pop", 3) == 0) {
         int pargc = expr->as.call.arg_count;
         if (pargc < 1 || pargc > 3) {
             runtime_error(eval, expr->line, "pop() takes 1 to 3 arguments");
@@ -3762,7 +3918,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: clear(list) [CoW] */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 5 &&
-        strncmp(expr->as.call.callee->as.ident.start, "clear", 5) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "clear", 5) == 0) {
         if (expr->as.call.arg_count != 1) {
             runtime_error(eval, expr->line, "clear() takes exactly 1 argument");
             return nova_val_none();
@@ -3793,7 +3949,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: contains(list, value) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 8 &&
-        strncmp(expr->as.call.callee->as.ident.start, "contains", 8) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "contains", 8) == 0) {
         if (expr->as.call.arg_count != 2) {
             runtime_error(eval, expr->line, "contains() takes exactly 2 arguments");
             return nova_val_none();
@@ -3825,7 +3981,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: insert(list, index, value) [CoW] */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 6 &&
-        strncmp(expr->as.call.callee->as.ident.start, "insert", 6) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "insert", 6) == 0) {
         if (expr->as.call.arg_count != 3) {
             runtime_error(eval, expr->line, "insert() takes exactly 3 arguments");
             return nova_val_none();
@@ -3882,7 +4038,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: index(list, value) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 5 &&
-        strncmp(expr->as.call.callee->as.ident.start, "index", 5) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "index", 5) == 0) {
         if (expr->as.call.arg_count != 2) {
             runtime_error(eval, expr->line, "index() takes exactly 2 arguments");
             return nova_val_none();
@@ -3914,7 +4070,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: remove(list, value) [CoW] */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 6 &&
-        strncmp(expr->as.call.callee->as.ident.start, "remove", 6) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "remove", 6) == 0) {
         if (expr->as.call.arg_count != 2) {
             runtime_error(eval, expr->line, "remove() takes exactly 2 arguments");
             return nova_val_none();
@@ -3958,7 +4114,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: slice(list_or_str, start[, end]) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 5 &&
-        strncmp(expr->as.call.callee->as.ident.start, "slice", 5) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "slice", 5) == 0) {
         int argc = expr->as.call.arg_count;
         if (argc < 2 || argc > 3) {
             runtime_error(eval, expr->line, "slice() takes 2 or 3 arguments");
@@ -4034,17 +4190,18 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: upper(str) / lower(str) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 5 &&
-        (strncmp(expr->as.call.callee->as.ident.start, "upper", 5) == 0 ||
-         strncmp(expr->as.call.callee->as.ident.start, "lower", 5) == 0)) {
+        (memcmp(expr->as.call.callee->as.ident.start, "upper", 5) == 0 ||
+         memcmp(expr->as.call.callee->as.ident.start, "lower", 5) == 0)) {
         const char* fn_name = expr->as.call.callee->as.ident.start;
-        int to_upper = (strncmp(fn_name, "upper", 5) == 0);
+        int to_upper = (memcmp(fn_name, "upper", 5) == 0);
         if (expr->as.call.arg_count != 1) {
             runtime_error(eval, expr->line, to_upper ? "upper() takes 1 argument" : "lower() takes 1 argument");
             return nova_val_none();
         }
-        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        NovaValue target_tmp; /* 읽기만 하므로 변수면 빌린다 */
+        NovaValue target = *eval_arg_borrow(eval, env, expr->as.call.args[0], &target_tmp);
         if (eval->had_error) {
-            nova_free_value(&target);
+            nova_free_value(&target_tmp);
             return nova_val_none();
         }
         NovaValue res = nova_val_none();
@@ -4053,16 +4210,16 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         } else {
             res = string_case_val(target.as.string_val.chars, target.as.string_val.length, to_upper);
         }
-        nova_free_value(&target);
+        nova_free_value(&target_tmp);
         return res;
     }
 
     /* Built-in: trim(str[, chars]) / strip(str[, chars]) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         ((expr->as.call.callee->as.ident.length == 4 &&
-          strncmp(expr->as.call.callee->as.ident.start, "trim", 4) == 0) ||
+          memcmp(expr->as.call.callee->as.ident.start, "trim", 4) == 0) ||
          (expr->as.call.callee->as.ident.length == 5 &&
-          strncmp(expr->as.call.callee->as.ident.start, "strip", 5) == 0))) {
+          memcmp(expr->as.call.callee->as.ident.start, "strip", 5) == 0))) {
         int argc = expr->as.call.arg_count;
         if (argc < 1 || argc > 2) {
             runtime_error(eval, expr->line, "trim()/strip() takes 1 or 2 arguments");
@@ -4101,9 +4258,9 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: pad_left(str, width[, fill]) / pad_right(...) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         ((expr->as.call.callee->as.ident.length == 8 &&
-          strncmp(expr->as.call.callee->as.ident.start, "pad_left", 8) == 0) ||
+          memcmp(expr->as.call.callee->as.ident.start, "pad_left", 8) == 0) ||
          (expr->as.call.callee->as.ident.length == 9 &&
-          strncmp(expr->as.call.callee->as.ident.start, "pad_right", 9) == 0))) {
+          memcmp(expr->as.call.callee->as.ident.start, "pad_right", 9) == 0))) {
         int is_left = expr->as.call.callee->as.ident.length == 8;
         int argc = expr->as.call.arg_count;
         if (argc < 2 || argc > 3) {
@@ -4164,20 +4321,28 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: split(str, sep) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 5 &&
-        strncmp(expr->as.call.callee->as.ident.start, "split", 5) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "split", 5) == 0) {
         if (expr->as.call.arg_count != 2) {
             runtime_error(eval, expr->line, "split() takes 2 arguments");
             return nova_val_none();
         }
-        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
+        /* 둘 다 읽기만 한다. 첫 인자는 둘째 인자가 아무것도 바꾸지 않을 때만 빌린다 */
+        NovaValue target_tmp, sep_tmp;
+        NovaValue target;
+        if (expr_is_pure_leaf(expr->as.call.args[1])) {
+            target = *eval_arg_borrow(eval, env, expr->as.call.args[0], &target_tmp);
+        } else {
+            target_tmp = eval_expr(eval, env, expr->as.call.args[0]);
+            target = target_tmp;
+        }
         if (eval->had_error) {
-            nova_free_value(&target);
+            nova_free_value(&target_tmp);
             return nova_val_none();
         }
-        NovaValue sep = eval_expr(eval, env, expr->as.call.args[1]);
+        NovaValue sep = *eval_arg_borrow(eval, env, expr->as.call.args[1], &sep_tmp);
         if (eval->had_error) {
-            nova_free_value(&sep);
-            nova_free_value(&target);
+            nova_free_value(&sep_tmp);
+            nova_free_value(&target_tmp);
             return nova_val_none();
         }
         NovaValue res = nova_val_none();
@@ -4193,15 +4358,15 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
                 res = nova_val_list_take(parts);
             }
         }
-        nova_free_value(&sep);
-        nova_free_value(&target);
+        nova_free_value(&sep_tmp);
+        nova_free_value(&target_tmp);
         return res;
     }
 
     /* Built-in: replace(str, old, new) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 7 &&
-        strncmp(expr->as.call.callee->as.ident.start, "replace", 7) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "replace", 7) == 0) {
         if (expr->as.call.arg_count != 3) {
             runtime_error(eval, expr->line, "replace() takes 3 arguments");
             return nova_val_none();
@@ -4247,7 +4412,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: join(list, sep) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 4 &&
-        strncmp(expr->as.call.callee->as.ident.start, "join", 4) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "join", 4) == 0) {
         if (expr->as.call.arg_count != 2) {
             runtime_error(eval, expr->line, "join() takes 2 arguments");
             return nova_val_none();
@@ -4284,7 +4449,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: starts_with(str, prefix) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 11 &&
-        strncmp(expr->as.call.callee->as.ident.start, "starts_with", 11) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "starts_with", 11) == 0) {
         if (expr->as.call.arg_count != 2) {
             runtime_error(eval, expr->line, "starts_with() takes 2 arguments");
             return nova_val_none();
@@ -4318,7 +4483,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: ends_with(str, suffix) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 9 &&
-        strncmp(expr->as.call.callee->as.ident.start, "ends_with", 9) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "ends_with", 9) == 0) {
         if (expr->as.call.arg_count != 2) {
             runtime_error(eval, expr->line, "ends_with() takes 2 arguments");
             return nova_val_none();
@@ -4352,7 +4517,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: range(stop) / range(start, stop) / range(start, stop, step) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 5 &&
-        strncmp(expr->as.call.callee->as.ident.start, "range", 5) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "range", 5) == 0) {
         int argc = expr->as.call.arg_count;
         if (argc < 1 || argc > 3) {
             runtime_error(eval, expr->line, "range() takes 1 to 3 arguments");
@@ -4463,7 +4628,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
     /* Built-in: xor(a, b) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 3 &&
-        strncmp(expr->as.call.callee->as.ident.start, "xor", 3) == 0) {
+        memcmp(expr->as.call.callee->as.ident.start, "xor", 3) == 0) {
         if (expr->as.call.arg_count != 2) {
             runtime_error(eval, expr->line, "xor() takes exactly 2 arguments");
             return nova_val_none();
@@ -5060,9 +5225,8 @@ static NOVA_NOINLINE NovaExecResult exec_for_lazy_range(NovaEvaluator* eval, Nov
     /* double 로 센다: 정수는 2^53 까지 정확하고, long 이 32 비트인 윈도우에서도 같게 돈다 */
     for (double cur = start; step > 0 ? cur < stop : cur > stop; cur += step) {
         if (eval->had_error) break;
-        NovaValue v = nova_val_number(cur);
-        env_set_local(loop_var_env, stmt->as.for_stmt.var_start, stmt->as.for_stmt.var_length, v);
-        nova_free_value(&v);
+        env_set_number_hint(loop_var_env, stmt->as.for_stmt.var_start, stmt->as.for_stmt.var_length,
+                            (int*)&stmt->as.for_stmt.slot_hint, cur);
         NovaExecResult r = exec_stmt(eval, env, stmt->as.for_stmt.body);
         if (r.flow == FLOW_RETURN) {
             final_res = r;
@@ -5072,6 +5236,106 @@ static NOVA_NOINLINE NovaExecResult exec_for_lazy_range(NovaEvaluator* eval, Nov
         if (r.flow == FLOW_BREAK) break;
     }
     return final_res;
+}
+
+/* 변수 대입 (x = ... / x += ...). 반복문 안에서 가장 자주 오는 문장이라 exec_stmt 가 큰 exec_stmt_slow 를 거치지 않고 바로 부른다 */
+static NOVA_NOINLINE NovaExecResult exec_assign(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt) {
+    NovaValue rhs = eval_expr(eval, env, stmt->as.assign.value);
+    if (eval->had_error) {
+        nova_free_value(&rhs);
+        return exec_normal(nova_val_none());
+    }
+
+    NovaEnv* target_env = resolve_target_env_for_name(
+        eval, env, stmt->as.assign.name_start, stmt->as.assign.name_length);
+
+    if (stmt->as.assign.is_const) {
+        /* const NAME = 값: 같은 곳에 이미 있으면 오류 */
+        if (env_find_local(target_env, stmt->as.assign.name_start, stmt->as.assign.name_length) >= 0 &&
+            env_has_const(target_env, stmt->as.assign.name_start, stmt->as.assign.name_length)) {
+            is_const_name(eval, env, stmt->as.assign.name_start, stmt->as.assign.name_length, stmt->line);
+        } else {
+            env_set_local(target_env, stmt->as.assign.name_start, stmt->as.assign.name_length, rhs);
+            env_mark_const(target_env, stmt->as.assign.name_start, stmt->as.assign.name_length);
+        }
+        nova_free_value(&rhs);
+        return exec_normal(nova_val_none());
+    }
+    if (target_env && target_env->const_count > 0 &&
+        is_const_name(eval, env, stmt->as.assign.name_start, stmt->as.assign.name_length, stmt->line)) {
+        nova_free_value(&rhs);
+        return exec_normal(nova_val_none());
+    }
+
+    int* slot_hint = (int*)&stmt->as.assign.slot_hint;
+    if (stmt->as.assign.op == TOK_ASSIGN) {
+        env_set_local_take(target_env, stmt->as.assign.name_start, stmt->as.assign.name_length, &rhs, slot_hint);
+    } else {
+        /* 빠른 길: 대상 env 에 이미 있는 변수면 그 칸에서 바로 계산한다.
+           (env_get_in_eval 도 대상 env 부터 찾으므로 같은 값을 읽는다) */
+        int idx = target_env ? env_find_local_hint(target_env, stmt->as.assign.name_start,
+                                                   stmt->as.assign.name_length, slot_hint) : -1;
+        if (idx >= 0) {
+            NovaValue* slot = &target_env->values[idx];
+            if (slot->kind == VAL_NUMBER && rhs.kind == VAL_NUMBER) {
+                if (stmt->as.assign.op == TOK_PLUS_EQ) {
+                    slot->as.number_val += rhs.as.number_val;
+                } else {
+                    NovaValue combined;
+                    if (eval_numeric_compound(eval, stmt->as.assign.op, *slot, rhs, stmt->line, &combined)) {
+                        slot->as.number_val = combined.as.number_val;
+                    }
+                }
+                return exec_normal(nova_val_none());
+            }
+            if (stmt->as.assign.op == TOK_PLUS_EQ && slot->kind == VAL_STRING && rhs.kind == VAL_STRING) {
+                if (!string_append_in_place(slot, rhs.as.string_val.chars, rhs.as.string_val.length, 1)) {
+                    runtime_error(eval, stmt->line, "Failed to concatenate strings in '+='");
+                }
+                nova_free_value(&rhs);
+                return exec_normal(nova_val_none());
+            }
+        }
+        NovaValue cur;
+        if (!env_get_in_eval(eval, env, stmt->as.assign.name_start, stmt->as.assign.name_length, &cur)) {
+            runtime_error(eval, stmt->line, "Cannot compound-assign to undefined variable");
+            nova_free_value(&rhs);
+            return exec_normal(nova_val_none());
+        }
+        NovaValue combined = nova_val_none();
+        if (stmt->as.assign.op == TOK_PLUS_EQ) {
+            if (cur.kind == VAL_NUMBER && rhs.kind == VAL_NUMBER) {
+                combined = nova_val_number(cur.as.number_val + rhs.as.number_val);
+            } else if (cur.kind == VAL_STRING && rhs.kind == VAL_STRING) {
+                combined = string_concat_val(cur.as.string_val.chars, cur.as.string_val.length,
+                                             rhs.as.string_val.chars, rhs.as.string_val.length);
+                if (combined.kind != VAL_STRING) {
+                    runtime_error(eval, stmt->line, "Failed to concatenate strings in '+='");
+                }
+            } else if (cur.kind == VAL_LIST && rhs.kind == VAL_LIST) {
+                NovaList* joined = list_concat_new(cur.as.list_val, rhs.as.list_val);
+                if (!joined) {
+                    runtime_error(eval, stmt->line, "Failed to concatenate lists in '+='");
+                } else {
+                    combined = nova_val_list_take(joined);
+                }
+            } else {
+                runtime_error(eval, stmt->line, "Unsupported compound assignment types for '+='");
+            }
+        } else {
+            eval_numeric_compound(eval, stmt->as.assign.op, cur, rhs, stmt->line, &combined);
+        }
+
+        if (!eval->had_error) {
+            env_set_local_take(target_env, stmt->as.assign.name_start, stmt->as.assign.name_length,
+                               &combined, slot_hint);
+        }
+        nova_free_value(&cur);
+        nova_free_value(&combined);
+    }
+
+    nova_free_value(&rhs);
+    return exec_normal(nova_val_none());
 }
 
 /* 재귀 경로에 자주 오는 문장(블록 · if · return · 식 · while)만 여기서 처리해서 C 스택 프레임을 작게 유지한다.
@@ -5128,6 +5392,8 @@ static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStm
             }
             return exec_normal(nova_val_none());
         }
+        case STMT_ASSIGN:
+            return exec_assign(eval, env, stmt);
         default:
             return exec_stmt_slow(eval, env, stmt);
     }
@@ -5289,77 +5555,8 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
             return exec_normal(nova_val_none());
         }
 
-        case STMT_ASSIGN: {
-            NovaValue rhs = eval_expr(eval, env, stmt->as.assign.value);
-            if (eval->had_error) {
-                nova_free_value(&rhs);
-                return exec_normal(nova_val_none());
-            }
-
-            NovaEnv* target_env = resolve_target_env_for_name(
-                eval, env, stmt->as.assign.name_start, stmt->as.assign.name_length);
-
-            if (stmt->as.assign.is_const) {
-                /* const NAME = 값: 같은 곳에 이미 있으면 오류 */
-                if (env_find_local(target_env, stmt->as.assign.name_start, stmt->as.assign.name_length) >= 0 &&
-                    env_has_const(target_env, stmt->as.assign.name_start, stmt->as.assign.name_length)) {
-                    is_const_name(eval, env, stmt->as.assign.name_start, stmt->as.assign.name_length, stmt->line);
-                } else {
-                    env_set_local(target_env, stmt->as.assign.name_start, stmt->as.assign.name_length, rhs);
-                    env_mark_const(target_env, stmt->as.assign.name_start, stmt->as.assign.name_length);
-                }
-                nova_free_value(&rhs);
-                return exec_normal(nova_val_none());
-            }
-            if (target_env && target_env->const_count > 0 &&
-                is_const_name(eval, env, stmt->as.assign.name_start, stmt->as.assign.name_length, stmt->line)) {
-                nova_free_value(&rhs);
-                return exec_normal(nova_val_none());
-            }
-
-            if (stmt->as.assign.op == TOK_ASSIGN) {
-                env_set_local(target_env, stmt->as.assign.name_start, stmt->as.assign.name_length, rhs);
-            } else {
-                NovaValue cur;
-                if (!env_get_in_eval(eval, env, stmt->as.assign.name_start, stmt->as.assign.name_length, &cur)) {
-                    runtime_error(eval, stmt->line, "Cannot compound-assign to undefined variable");
-                    nova_free_value(&rhs);
-                    return exec_normal(nova_val_none());
-                }
-                NovaValue combined = nova_val_none();
-                if (stmt->as.assign.op == TOK_PLUS_EQ) {
-                    if (cur.kind == VAL_NUMBER && rhs.kind == VAL_NUMBER) {
-                        combined = nova_val_number(cur.as.number_val + rhs.as.number_val);
-                    } else if (cur.kind == VAL_STRING && rhs.kind == VAL_STRING) {
-                        combined = string_concat_val(cur.as.string_val.chars, cur.as.string_val.length,
-                                                     rhs.as.string_val.chars, rhs.as.string_val.length);
-                        if (combined.kind != VAL_STRING) {
-                            runtime_error(eval, stmt->line, "Failed to concatenate strings in '+='");
-                        }
-                    } else if (cur.kind == VAL_LIST && rhs.kind == VAL_LIST) {
-                        NovaList* joined = list_concat_new(cur.as.list_val, rhs.as.list_val);
-                        if (!joined) {
-                            runtime_error(eval, stmt->line, "Failed to concatenate lists in '+='");
-                        } else {
-                            combined = nova_val_list_take(joined);
-                        }
-                    } else {
-                        runtime_error(eval, stmt->line, "Unsupported compound assignment types for '+='");
-                    }
-                } else {
-                    eval_numeric_compound(eval, stmt->as.assign.op, cur, rhs, stmt->line, &combined);
-                }
-
-                if (!eval->had_error) {
-                    env_set_local(target_env, stmt->as.assign.name_start, stmt->as.assign.name_length, combined);
-                }
-                nova_free_value(&cur);
-                nova_free_value(&combined);
-            }
-
-            nova_free_value(&rhs);
-            return exec_normal(nova_val_none());
-        }
+        case STMT_ASSIGN:
+            return exec_assign(eval, env, stmt);
 
         case STMT_INDEX_ASSIGN: {
             NovaValue target = eval_expr(eval, env, stmt->as.index_assign.target);
@@ -5693,10 +5890,9 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
                     if (eval->had_error) break;
                     if (inclusive ? (cur > end) : (cur >= end)) break;
 
-                    NovaValue v = nova_val_number((double)cur);
-                    env_set_local(loop_var_env, stmt->as.for_range.var_start,
-                                  stmt->as.for_range.var_length, v);
-                    nova_free_value(&v);
+                    env_set_number_hint(loop_var_env, stmt->as.for_range.var_start,
+                                        stmt->as.for_range.var_length,
+                                        (int*)&stmt->as.for_range.slot_hint, (double)cur);
 
                     NovaExecResult step = exec_stmt(eval, env, stmt->as.for_range.body);
                     if (step.flow == FLOW_RETURN) {
@@ -5719,10 +5915,9 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
                     if (eval->had_error) break;
                     if (inclusive ? (cur < end) : (cur <= end)) break;
 
-                    NovaValue v = nova_val_number((double)cur);
-                    env_set_local(loop_var_env, stmt->as.for_range.var_start,
-                                  stmt->as.for_range.var_length, v);
-                    nova_free_value(&v);
+                    env_set_number_hint(loop_var_env, stmt->as.for_range.var_start,
+                                        stmt->as.for_range.var_length,
+                                        (int*)&stmt->as.for_range.slot_hint, (double)cur);
 
                     NovaExecResult step = exec_stmt(eval, env, stmt->as.for_range.body);
                     if (step.flow == FLOW_RETURN) {

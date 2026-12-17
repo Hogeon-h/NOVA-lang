@@ -175,6 +175,7 @@ struct NovaStmt {
             NovaTokenType op; /* TOK_ASSIGN, TOK_PLUS_EQ, TOK_MINUS_EQ, TOK_STAR_EQ, TOK_SLASH_EQ, TOK_DSLASH_EQ, TOK_PERCENT_EQ */
             NovaExpr* value;
             int is_const;     /* const NAME = ... */
+            int slot_hint;    /* 실행 중 기억: 지난번에 넣은 env 칸 번호 + 1 (0 = 모름). 이름을 확인하고 쓰므로 틀려도 느려질 뿐 */
         } assign;
         struct {
             const char* name;
@@ -231,6 +232,7 @@ struct NovaStmt {
             const char** more_vars; /* for a, b in ...: var_start 가 a, 나머지가 여기 */
             int* more_lens;
             int more_count;
+            int slot_hint;    /* 반복 변수 칸 기억 (assign.slot_hint 와 같은 방식) */
         } for_stmt;
         struct {
             const char* var_start;
@@ -239,6 +241,7 @@ struct NovaStmt {
             NovaExpr* end_expr;
             int inclusive;
             NovaStmt* body; /* STMT_BLOCK */
+            int slot_hint;    /* 반복 변수 칸 기억 (assign.slot_hint 와 같은 방식) */
         } for_range;
         struct {
             const char* name_start;
