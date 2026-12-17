@@ -456,15 +456,59 @@ static void nova_env_dispose(NovaEnv* env) {
     nova_env_release(parent);
 }
 
-/* env 안에 저장된 함수 중 자기 자신(env)을 클로저로 잡고 있는 개수 */
-static int nova_env_self_refs(const NovaEnv* env) {
+/* 값 하나 안에서 env 를 클로저로 잡은 함수 수. 이 env 만 들고 있는 (참조 1) 리스트 · dict · 객체 안도 본다:
+   함수 안에서 lambda 를 리스트에 담아 두는 경우 (env → 리스트 → lambda → env) 도 순환이다.
+   *budget 은 볼 수 있는 남은 값 수 (큰 자료를 매번 다 훑지 않게). 다 쓰면 -1 (모름 = 안 끊음) */
+static int nova_value_self_refs(const NovaValue* v, const NovaEnv* env, int depth, int* budget) {
+    if (--*budget < 0) return -1;
+    if (v->kind == VAL_FUNC) return v->as.func_val.closure == env ? 1 : 0;
+    if (depth >= 8) return 0;
     int n = 0;
+    if (v->kind == VAL_LIST && v->as.list_val && v->as.list_val->ref_count == 1) {
+        const NovaList* l = v->as.list_val;
+        for (int i = 0; i < l->count; i++) {
+            int k = nova_value_self_refs(&l->items[i], env, depth + 1, budget);
+            if (k < 0) return -1;
+            n += k;
+        }
+    } else if (v->kind == VAL_DICT && v->as.dict_val && v->as.dict_val->ref_count == 1) {
+        const NovaDict* d = v->as.dict_val;
+        for (int i = 0; i < d->count; i++) {
+            int k = nova_value_self_refs(&d->values[i], env, depth + 1, budget);
+            if (k < 0) return -1;
+            n += k;
+        }
+    } else if (v->kind == VAL_INSTANCE && v->as.instance_val && v->as.instance_val->ref_count == 1) {
+        const NovaInstance* inst = v->as.instance_val;
+        for (int i = 0; i < inst->prop_count; i++) {
+            int k = nova_value_self_refs(&inst->prop_values[i], env, depth + 1, budget);
+            if (k < 0) return -1;
+            n += k;
+        }
+    }
+    return n;
+}
+
+/* env 안에 저장된 것 중 자기 자신(env)을 클로저로 잡고 있는 개수 (모르면 -1).
+   deep = 0 이면 칸에 바로 든 함수 · class 만 (참조가 줄 때마다 부르므로 싸게), 1 이면 리스트 · dict · 객체 안까지 */
+static int nova_env_self_refs(const NovaEnv* env, int deep) {
+    int n = 0;
+    int budget = 4096;
     for (int i = 0; i < env->count; i++) {
         const NovaValue* v = &env->values[i];
-        if (v->kind == VAL_FUNC && v->as.func_val.closure == env) n++;
         /* 함수 안에서 정의한 class 도 같은 순환 (class 는 정의된 env 를 잡음). 이 칸 말고 붙잡는 곳이 없을 때만 */
-        else if (v->kind == VAL_CLASS && v->as.class_val &&
-                 v->as.class_val->closure == env && v->as.class_val->ref_count == 1) n++;
+        if (v->kind == VAL_CLASS && v->as.class_val &&
+            v->as.class_val->closure == env && v->as.class_val->ref_count == 1) {
+            n++;
+            continue;
+        }
+        if (!deep) {
+            if (v->kind == VAL_FUNC && v->as.func_val.closure == env) n++;
+            continue;
+        }
+        int k = nova_value_self_refs(v, env, 0, &budget);
+        if (k < 0) return -1;
+        n += k;
     }
     return n;
 }
@@ -483,9 +527,11 @@ void nova_env_release(NovaEnv* env) {
    그 env 는 그것을 변수로 들고 있어서 서로를 붙잡는다. 남은 참조가 전부 이런 자기 참조뿐이면
    밖에서 이 env 에 닿을 방법이 없으므로 내용을 비워 순환을 끊는다.
    밖으로 나간 경우(반환 · 다른 변수 · 리스트에 저장)는 그 복사본이 참조를 하나 더 들고 있어서 여기 안 걸린다 */
-void nova_env_try_break_cycle(NovaEnv* env) {
-    if (!env || env->ref_count <= 0 || env->is_evaluator_root) return;
-    if (env->ref_count <= env->count && env->ref_count == nova_env_self_refs(env)) {
+/* held = 부르는 쪽이 아직 들고 있어서 순환과 상관없는 참조 수 (그 참조는 부르는 쪽이 나중에 놓는다) */
+static void nova_env_break_cycle_impl(NovaEnv* env, int deep, int held) {
+    if (!env || env->ref_count <= held || env->is_evaluator_root) return;
+    if (!deep && env->ref_count > env->count) return;
+    if (env->ref_count - held == nova_env_self_refs(env, deep)) {
         env->ref_count++; /* 비우는 동안 해제되지 않게 */
         nova_env_clear_entries(env);
         env->ref_count--;
@@ -493,6 +539,16 @@ void nova_env_try_break_cycle(NovaEnv* env) {
             nova_env_dispose(env);
         }
     }
+}
+
+void nova_env_try_break_cycle(NovaEnv* env) {
+    nova_env_break_cycle_impl(env, 0, 0);
+}
+
+/* 함수 호출이 끝났을 때 한 번: 리스트 · dict · 객체 안에 담긴 클로저까지 본다.
+   부르는 쪽이 참조 하나를 들고 있다 (그 뒤에 nova_env_release 로 놓는다) */
+void nova_env_try_break_cycle_deep(NovaEnv* env) {
+    nova_env_break_cycle_impl(env, 1, 1);
 }
 
 int nova_env_push_owned(NovaEnv* env, const NovaStmt* owner, const char* name, int len, NovaValue value) {
