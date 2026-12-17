@@ -55,6 +55,7 @@ typedef struct {
 
 /* vm.h (이 파일 맨 끝에서 include): make 함수 몸체를 바이트코드로 실행 */
 static NovaExecResult vm_exec_function_body(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* decl);
+static NovaExecResult exec_try_finally(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt);
 /* 함수 밖 (맨 위 코드 등) 의 while · for 를 바이트코드로. 돌렸으면 1 */
 static int vm_try_loop(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt, NovaExecResult* out);
 
@@ -351,13 +352,53 @@ static void env_declare_global(NovaEvaluator* eval, NovaEnv* env, const char* na
     }
 }
 
+static int env_is_declared_nonlocal(const NovaEnv* env, const char* name, int len) {
+    for (int i = 0; i < env->nonlocal_count; i++) {
+        if (env->nonlocal_name_lens[i] == len && memcmp(env->nonlocal_names[i], name, (size_t)len) == 0) return 1;
+    }
+    return 0;
+}
+
+/* nonlocal 이름이 가리키는 바깥 함수의 env (전역은 아님). 없으면 NULL */
+static NovaEnv* env_find_nonlocal_owner(const NovaEvaluator* eval, NovaEnv* env, const char* name, int len) {
+    for (NovaEnv* e = env->parent; e && e != eval->globals; e = e->parent) {
+        if (nova_env_find_name(e, name, len) >= 0) return e;
+    }
+    return NULL;
+}
+
 static NovaEnv* resolve_target_env_for_name(const NovaEvaluator* eval, NovaEnv* env,
                                             const char* name, int len) {
     if (eval && eval->globals && env && env != eval->globals &&
         env_is_declared_global(env, name, len)) {
         return eval->globals;
     }
+    if (env && env->nonlocal_count > 0 && env_is_declared_nonlocal(env, name, len)) {
+        NovaEnv* owner = env_find_nonlocal_owner(eval, env, name, len);
+        if (owner) return owner;
+    }
     return env;
+}
+
+static void env_declare_nonlocal(NovaEvaluator* eval, NovaEnv* env, const char* name, int len, int line) {
+    if (env == eval->globals || !env_find_nonlocal_owner(eval, env, name, len)) {
+        runtime_errorf(eval, line, "No binding for nonlocal '%.*s' found", len, name);
+        return;
+    }
+    if (env_is_declared_nonlocal(env, name, len)) return;
+    char** nn = (char**)realloc(env->nonlocal_names, sizeof(char*) * (size_t)(env->nonlocal_count + 1));
+    if (nn) env->nonlocal_names = nn;
+    int* nl = (int*)realloc(env->nonlocal_name_lens, sizeof(int) * (size_t)(env->nonlocal_count + 1));
+    if (nl) env->nonlocal_name_lens = nl;
+    char* copy = nova_dup_n(name, len);
+    if (!nn || !nl || !copy) {
+        free(copy);
+        runtime_error(eval, line, "Out of memory in nonlocal");
+        return;
+    }
+    env->nonlocal_names[env->nonlocal_count] = copy;
+    env->nonlocal_name_lens[env->nonlocal_count] = len;
+    env->nonlocal_count++;
 }
 
 static NovaValue string_unescape_val(const char* src, int len) {
@@ -4998,6 +5039,8 @@ static NOVA_NOINLINE NovaValue eval_listcomp_expr(NovaEvaluator* eval, NovaEnv* 
     }
     /* 반복 변수는 안쪽 범위에 (밖의 같은 이름을 덮어쓰지 않음, Python 3 과 같음) */
     NovaEnv* scope = nova_env_new(env);
+    const NovaExpr* key_expr = expr->as.listcomp.key;
+    NovaDict* out_dict = key_expr ? nova_dict_new() : NULL;
     NovaList* out = nova_list_new(src->count > 0 ? src->count : 1);
     int nv = expr->as.listcomp.var_count;
     for (int i = 0; scope && out && i < src->count && !eval->had_error; i++) {
@@ -5018,12 +5061,41 @@ static NOVA_NOINLINE NovaValue eval_listcomp_expr(NovaEvaluator* eval, NovaEnv* 
             nova_free_value(&c);
             if (!keep) continue;
         }
+        if (key_expr) {
+            /* {키: 값 for ...}: 키를 먼저 계산 (Python 과 같음) */
+            NovaValue kv = eval_expr(eval, scope, key_expr);
+            if (eval->had_error) {
+                nova_free_value(&kv);
+                break;
+            }
+            if (!nova_dict_key_ok(kv)) {
+                nova_free_value(&kv);
+                runtime_error(eval, expr->line, "Dict keys must be strings, numbers, True/False or None");
+                break;
+            }
+            NovaValue vv = eval_expr(eval, scope, expr->as.listcomp.elem);
+            if (!eval->had_error && out_dict && !nova_dict_set(out_dict, kv, vv)) {
+                runtime_error(eval, expr->line, "Out of memory in dict comprehension");
+            }
+            nova_free_value(&kv);
+            nova_free_value(&vv);
+            continue;
+        }
         NovaValue v = eval_expr(eval, scope, expr->as.listcomp.elem);
         if (!eval->had_error) nova_list_append(out, v);
         nova_free_value(&v);
     }
     nova_list_release(src);
     if (scope) nova_env_release(scope);
+    if (key_expr) {
+        if (out) nova_list_release(out);
+        if (!out_dict || !scope || eval->had_error) {
+            nova_dict_release(out_dict);
+            if (!eval->had_error) runtime_error(eval, expr->line, "Out of memory in dict comprehension");
+            return nova_val_none();
+        }
+        return nova_val_dict_take(out_dict);
+    }
     if (!out || !scope || eval->had_error) {
         if (out) nova_list_release(out);
         if (!eval->had_error) runtime_error(eval, expr->line, "Out of memory in list comprehension");
@@ -5652,6 +5724,76 @@ static NovaExecResult exec_stmt(NovaEvaluator* eval, NovaEnv* env, const NovaStm
     }
 }
 
+static char* dup_or_null(const char* s) {
+    return s ? nova_dup_n(s, (int)strlen(s)) : NULL;
+}
+
+/* try (catch) finally: finally 는 언제나 돈다 (Python 과 같음).
+   - try · catch 의 결과 (return 값 · break · continue · 안 잡힌 오류) 는 finally 가 끝난 뒤 그대로 이어진다
+   - finally 안에서 return · break · continue 하거나 오류가 나면 그것이 앞의 결과를 대신한다
+   - 단계 한도로 멈췄으면 finally 도 돌지 않는다 (잡을 수 없는 멈춤)
+   catch 가 없으면 try 안의 오류는 잡히지 않은 오류라 원래처럼 바로 화면에 찍힌다 */
+static NOVA_NOINLINE NovaExecResult exec_try_finally(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt) {
+    NovaExecResult res;
+    if (stmt->as.try_catch.catch_block) {
+        /* try / catch 부분은 원래 처리 그대로 (finally 없는 문장처럼) */
+        NovaStmt plain = *stmt;
+        plain.as.try_catch.finally_block = NULL;
+        res = exec_stmt_slow(eval, env, &plain);
+    } else {
+        /* catch 가 없어도 오류는 finally 가 끝난 뒤에 나가므로 그때 찍는다 (finally 가 return 하면 안 찍힘) */
+        eval->try_depth++;
+        res = exec_stmt(eval, env, stmt->as.try_catch.try_block);
+        eval->try_depth--;
+    }
+    if (eval->aborted) {
+        nova_free_value(&res.value);
+        eval->had_error = 1;
+        return exec_normal(nova_val_none());
+    }
+
+    int pending_error = eval->had_error;
+    int pending_line = eval->current_line;
+    int print_pending = pending_error && !stmt->as.try_catch.catch_block;
+    char* saved_msg = NULL;
+    char* saved_type = NULL;
+    int saved_code = 0;
+    if (pending_error) {
+        saved_msg = dup_or_null(eval->last_error_msg);
+        saved_type = dup_or_null(eval->last_error_type);
+        saved_code = eval->last_error_code;
+        nova_free_value(&res.value);
+        res = exec_normal(nova_val_none());
+    }
+    eval->had_error = 0;
+    eval->caught_error = 0;
+
+    NovaExecResult fin = exec_stmt(eval, env, stmt->as.try_catch.finally_block);
+    if (eval->had_error || fin.flow != FLOW_NORMAL) {
+        /* finally 의 오류 · return · break 가 앞의 결과를 대신한다 */
+        nova_free_value(&res.value);
+        free(saved_msg);
+        free(saved_type);
+        return fin;
+    }
+    nova_free_value(&fin.value);
+
+    if (pending_error) {
+        set_last_error_msg(eval, saved_msg ? saved_msg : "Runtime error");
+        set_last_error_type(eval, saved_type ? saved_type : "RuntimeError");
+        eval->last_error_code = saved_code;
+        free(saved_msg);
+        free(saved_type);
+        eval->had_error = 1;
+        eval->caught_error = 1;
+        if (print_pending && eval->try_depth <= 0) {
+            fprintf(stderr, "[line %d] Runtime error: %s\n", pending_line, eval->last_error_msg);
+        }
+        return exec_normal(nova_val_none());
+    }
+    return res;
+}
+
 static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt) {
     if (!stmt || eval->had_error) {
         return exec_normal(nova_val_none());
@@ -5667,9 +5809,58 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
         case STMT_CONTINUE:
             return exec_flow(FLOW_CONTINUE, nova_val_none());
 
+        case STMT_DEL: {
+            const NovaExpr* ie = stmt->as.expr;
+            NovaValue target = eval_expr(eval, env, ie->as.index.target);
+            if (eval->had_error) {
+                nova_free_value(&target);
+                return exec_normal(nova_val_none());
+            }
+            NovaValue idx = eval_expr(eval, env, ie->as.index.index);
+            if (eval->had_error) {
+                nova_free_value(&idx);
+                nova_free_value(&target);
+                return exec_normal(nova_val_none());
+            }
+            if (target.kind == VAL_DICT && target.as.dict_val) {
+                if (cow_prepare_target(eval, env, ie->as.index.target, &target, stmt->line) &&
+                    !nova_dict_remove(target.as.dict_val, idx, NULL)) {
+                    NovaStrBuf kb;
+                    nova_sb_init(&kb);
+                    nova_sb_append_cstr(&kb, "Key not found in dict: ");
+                    value_append(&kb, idx, 1, 0);
+                    char* msg = nova_sb_take(&kb, NULL);
+                    runtime_error(eval, stmt->line, msg ? msg : "Key not found in dict");
+                    free(msg);
+                }
+            } else if (target.kind == VAL_LIST && target.as.list_val && target.as.list_val->ref_count > 0) {
+                long at = 0;
+                if (idx.kind != VAL_NUMBER) {
+                    runtime_error(eval, stmt->line, "List index must be a number");
+                } else if (!resolve_index(target.as.list_val->count, idx.as.number_val, &at)) {
+                    runtime_error(eval, stmt->line, "List index out of range");
+                } else if (cow_prepare_target(eval, env, ie->as.index.target, &target, stmt->line)) {
+                    NovaList* l = target.as.list_val;
+                    nova_free_value(&l->items[at]);
+                    memmove(&l->items[at], &l->items[at + 1], sizeof(NovaValue) * (size_t)(l->count - at - 1));
+                    l->count--;
+                }
+            } else {
+                runtime_error(eval, stmt->line, "del needs a list or dict item");
+            }
+            nova_free_value(&idx);
+            nova_free_value(&target);
+            return exec_normal(nova_val_none());
+        }
+
         case STMT_GLOBAL: {
             for (int i = 0; i < stmt->as.global_stmt.count; i++) {
                 if (eval->had_error) break;
+                if (stmt->as.global_stmt.is_nonlocal) {
+                    env_declare_nonlocal(eval, env, stmt->as.global_stmt.names[i],
+                                         stmt->as.global_stmt.name_lengths[i], stmt->line);
+                    continue;
+                }
                 env_declare_global(eval, env,
                                    stmt->as.global_stmt.names[i],
                                    stmt->as.global_stmt.name_lengths[i],
@@ -6125,6 +6316,9 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
         }
 
         case STMT_TRY_CATCH: {
+            if (stmt->as.try_catch.finally_block || !stmt->as.try_catch.catch_block) {
+                return exec_try_finally(eval, env, stmt);
+            }
             int prev_err = eval->had_error;
             eval->had_error = 0;
             eval->caught_error = 0;

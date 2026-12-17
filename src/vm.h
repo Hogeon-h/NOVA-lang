@@ -279,7 +279,8 @@ static int vm_scan_ok(const NovaStmt* s) {
         case STMT_FOR_RANGE:
             return vm_scan_ok(s->as.for_range.body);
         case STMT_TRY_CATCH:
-            return vm_scan_ok(s->as.try_catch.try_block) && vm_scan_ok(s->as.try_catch.catch_block);
+            return vm_scan_ok(s->as.try_catch.try_block) && vm_scan_ok(s->as.try_catch.catch_block) &&
+                   vm_scan_ok(s->as.try_catch.finally_block);
         case STMT_MATCH:
             for (int i = 0; i < s->as.match_stmt.case_count; i++)
                 if (!vm_scan_ok(s->as.match_stmt.bodies[i])) return 0;

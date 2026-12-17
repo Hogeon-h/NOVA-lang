@@ -405,6 +405,15 @@ void nova_env_index_add(NovaEnv* env, int entry_index) {
     env->name_index[slot] = entry_index + 1;
 }
 
+void nova_env_free_nonlocals(NovaEnv* env) {
+    for (int i = 0; i < env->nonlocal_count; i++) free(env->nonlocal_names[i]);
+    free(env->nonlocal_names);
+    free(env->nonlocal_name_lens);
+    env->nonlocal_names = NULL;
+    env->nonlocal_name_lens = NULL;
+    env->nonlocal_count = 0;
+}
+
 void nova_env_clear_entries(NovaEnv* env) {
     if (!env) return;
 
@@ -441,6 +450,7 @@ void nova_env_clear_entries(NovaEnv* env) {
     env->global_name_lens = NULL;
     env->global_count = 0;
     env->global_capacity = 0;
+    nova_env_free_nonlocals(env);
     free(values);
 }
 
@@ -755,6 +765,7 @@ void nova_env_recycle(NovaEnv* env) {
         env->global_count = 0;
         env->global_capacity = 0;
     }
+    if (env->nonlocal_names) nova_env_free_nonlocals(env);
     nova_env_release(parent);
 }
 
