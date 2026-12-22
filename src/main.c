@@ -1,3 +1,6 @@
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "nova_host.h"
 #include <limits.h>
 #include <stdint.h>
@@ -5,6 +8,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <process.h>
+#else
+#include <sys/resource.h>
+#endif
 
 /* MSVC 에는 S_ISDIR 가 없다 */
 #if !defined(S_ISDIR) && defined(_S_IFMT) && defined(_S_IFDIR)
@@ -102,7 +112,7 @@ static char* read_file_all(const char* path) {
     return buffer;
 }
 
-int main(int argc, char** argv) {
+static int run_cli(int argc, char** argv) {
     /* nova [--max-steps N] <script.nova> */
     long long max_steps = 0;
     int ai = 1;
@@ -178,3 +188,47 @@ int main(int argc, char** argv) {
     free(source);
     return exit_code;
 }
+
+/* CLI 는 스택 크기를 알 수 있으니 그 절반까지 재귀에 쓴다 (보통 8MB → 4MB) */
+#define CLI_STACK_BYTES ((size_t)8 * 1024 * 1024)
+
+#if defined(_WIN32)
+
+typedef struct {
+    int argc;
+    char** argv;
+    int exit_code;
+} CliArgs;
+
+static unsigned __stdcall cli_thread(void* p) {
+    CliArgs* a = (CliArgs*)p;
+    a->exit_code = run_cli(a->argc, a->argv);
+    return 0;
+}
+
+/* 윈도우 메인 스레드는 스택이 1MB 뿐이라 재귀가 얕다. 8MB 스레드를 만들어 거기서 돌린다 */
+int main(int argc, char** argv) {
+    CliArgs a = {argc, argv, 1};
+    uintptr_t h = _beginthreadex(NULL, (unsigned)CLI_STACK_BYTES, cli_thread, &a,
+                                 CREATE_SUSPENDED | STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!h) return run_cli(argc, argv); /* 못 만들면 기본 한도 (512KB) 로 */
+    nova_host_set_max_stack(CLI_STACK_BYTES / 2);
+    ResumeThread((HANDLE)h);
+    WaitForSingleObject((HANDLE)h, INFINITE);
+    CloseHandle((HANDLE)h);
+    return a.exit_code;
+}
+
+#else
+
+int main(int argc, char** argv) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_STACK, &rl) == 0) {
+        size_t bytes = CLI_STACK_BYTES;
+        if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < (rlim_t)bytes) bytes = (size_t)rl.rlim_cur;
+        nova_host_set_max_stack(bytes / 2);
+    }
+    return run_cli(argc, argv);
+}
+
+#endif

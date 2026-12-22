@@ -10,3 +10,4 @@ nova_bench
 nova_asan_novm
 nova_asan_sw
 vm_fuzz_fail_*.nova
+nova_asan_gc

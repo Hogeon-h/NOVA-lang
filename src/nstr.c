@@ -1,5 +1,6 @@
 #include "nstr.h"
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,19 +20,49 @@ int nova_utf8_char_len(const char* s, int byte_len, int byte_pos) {
     return n;
 }
 
+/* 8 바이트가 전부 ASCII 인지 */
+static inline int ascii8(const char* s) {
+    uint64_t w;
+    memcpy(&w, s, sizeof w);
+    return (w & 0x8080808080808080ULL) == 0;
+}
+
+/* nova_utf8_char_len 과 같은 결과 (at < len). 가장 흔한 한 바이트 · 세 바이트 (한글) 를 먼저 본다 */
+static inline int char_len_at(const char* s, int len, int at) {
+    unsigned char c = (unsigned char)s[at];
+    if (c < 0x80) return 1;
+    if (c >= 0xE0 && c < 0xF0 && at + 3 <= len && ((unsigned char)s[at + 1] & 0xC0) == 0x80 &&
+        ((unsigned char)s[at + 2] & 0xC0) == 0x80) return 3;
+    return nova_utf8_char_len(s, len, at);
+}
+
 int nova_utf8_count(const char* s, int byte_len) {
     int count = 0;
+    if (!s) return 0;
     for (int i = 0; i < byte_len;) {
-        i += nova_utf8_char_len(s, byte_len, i);
-        count++;
+        if (byte_len - i >= 8 && ascii8(s + i)) {
+            i += 8;
+            count += 8;
+            continue;
+        }
+        for (int k = 0; k < 8 && i < byte_len; k++) {
+            i += char_len_at(s, byte_len, i);
+            count++;
+        }
     }
     return count;
 }
 
 int nova_utf8_offset(const char* s, int byte_len, int char_index) {
-    int i = 0;
-    for (int k = 0; k < char_index && i < byte_len; k++) {
-        i += nova_utf8_char_len(s, byte_len, i);
+    int i = 0, k = 0;
+    if (!s) return 0;
+    while (k < char_index && i < byte_len) {
+        if (char_index - k >= 8 && byte_len - i >= 8 && ascii8(s + i)) {
+            i += 8;
+            k += 8;
+            continue;
+        }
+        for (int m = 0; m < 8 && k < char_index && i < byte_len; m++, k++) i += char_len_at(s, byte_len, i);
     }
     return i;
 }

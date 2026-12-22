@@ -69,6 +69,7 @@ struct NovaExpr {
             const char* name_start;
             int name_length;
             int prop_hint; /* 실행 중 기억: 지난번 찾은 속성 칸 번호 + 1 (0 = 모름). 이름을 확인하고 쓰므로 틀려도 느려질 뿐 */
+            int method_hint; /* 실행 중 기억: 값 종류 * 64 + 내장 메서드 번호 (0 = 모름) */
         } prop;
         struct {
             NovaTokenType op;
@@ -270,12 +271,15 @@ struct NovaStmt {
             NovaStmt** methods;
             int method_count;
             NovaExpr* base; /* class B(A): 의 A (없으면 NULL) */
+            NovaStmt** vars; /* 클래스 변수: 몸체의 이름 = 값 (STMT_ASSIGN) */
+            int var_count;
         } class_def;
         struct {
             NovaExpr* subject;
             NovaExpr*** patterns; /* case 마다 패턴 목록 (case _ 는 0 개) */
             int* pattern_counts;
             NovaStmt** bodies;
+            NovaExpr** guards;    /* case 패턴 if 조건: (없으면 NULL) */
             int case_count;
         } match_stmt;
         struct {

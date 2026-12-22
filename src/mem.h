@@ -32,6 +32,19 @@ void nova_env_free_nonlocals(NovaEnv* env);
 int nova_env_find_name(const NovaEnv* env, const char* name, int len);
 void nova_env_index_add(NovaEnv* env, int entry_index);
 
+/* 순환 참조 수거 */
+NovaHeap* nova_heap_new(void);
+void nova_heap_attach_root(NovaHeap* heap, NovaEnv* globals);
+/* 아무도 못 닿는 순환 (a.other = b, b.other = a 등) 을 푼다. 푼 객체 · 클래스 · env 수. 메모리가 모자라면 아무것도 안 하고 0 */
+int nova_heap_collect(NovaHeap* heap);
+/* evaluator 를 없앨 때: 마지막으로 수거하고, 호스트가 아직 들고 있는 것은 목록에서만 뺀다 */
+void nova_heap_free(NovaHeap* heap);
+/* 자동 수거를 시작할 살아 있는 객체 수 (0 = 자동 수거 끔) */
+void nova_heap_set_threshold(NovaHeap* heap, int objects);
+void nova_heap_maybe_collect(NovaHeap* heap);
+void nova_gc_track_instance(NovaInstance* inst);
+void nova_gc_track_class(NovaClass* cls);
+
 char* nova_dup_n(const char* s, int len);
 
 void nova_func_decl_retain(const NovaStmt* decl);

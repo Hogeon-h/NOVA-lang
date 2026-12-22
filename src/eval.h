@@ -29,11 +29,20 @@ typedef struct NovaDict NovaDict;
 
 typedef NovaValue (*NovaNativeFn)(NovaEvaluator* eval, int argc, const NovaValue* argv, void* user_data);
 
+/* 순환 참조 수거 (mem.c): 객체 · 클래스 · env 는 evaluator 의 목록에 걸려 있다 */
+typedef struct NovaHeap NovaHeap;
+typedef struct NovaGcLink {
+    struct NovaGcLink* prev; /* 목록에 없으면 NULL */
+    struct NovaGcLink* next;
+    int refs;                /* 수거하는 동안만 씀 */
+} NovaGcLink;
+
 struct NovaList {
     NovaValue* items;
     int count;
     int capacity;
     int ref_count;
+    int gc_refs;     /* 수거하는 동안만 씀 (평소 0) */
 };
 
 /* dict: 넣은 순서를 지키는 해시 테이블. 키는 문자열 · 숫자 · True/False · None */
@@ -45,6 +54,7 @@ struct NovaDict {
     int* index;      /* 해시 칸 → 항목 번호 (-1 = 빈 칸), 크기 index_cap (2 의 거듭제곱) */
     int index_cap;
     int ref_count;
+    int gc_refs;
 };
 
 struct NovaClass {
@@ -53,6 +63,8 @@ struct NovaClass {
     const NovaStmt* decl; /* STMT_CLASS_DEF */
     int ref_count;
     NovaClass* base;      /* class B(A): 의 A (없으면 NULL) */
+    NovaDict* vars;       /* 클래스 변수 (이름 → 값). 없으면 NULL */
+    NovaGcLink gc;
 };
 
 struct NovaInstance {
@@ -62,6 +74,7 @@ struct NovaInstance {
     int prop_count;
     int prop_capacity;
     int ref_count;
+    NovaGcLink gc;
 };
 
 struct NovaValue {
@@ -90,6 +103,7 @@ struct NovaBoundMethod {
     NovaValue receiver; /* VAL_INSTANCE */
     NovaValue method;   /* VAL_FUNC */
     int ref_count;
+    int gc_refs;
 };
 
 struct NovaEnv {
@@ -116,6 +130,8 @@ struct NovaEnv {
     char** nonlocal_names; /* nonlocal 로 선언한 이름: 대입하면 바깥 함수의 변수를 바꾼다 */
     int* nonlocal_name_lens;
     int nonlocal_count;
+    NovaHeap* heap; /* 이 env 를 만든 evaluator 의 목록 (부모에게서 물려받음) */
+    NovaGcLink gc;
 };
 
 struct NovaEvaluator {
@@ -145,6 +161,10 @@ void nova_evaluator_free(NovaEvaluator* eval);
 NovaValue nova_eval_program(NovaEvaluator* eval, const NovaProgram* program);
 NovaValue nova_call_value(NovaEvaluator* eval, NovaValue callee, int argc, const NovaValue* argv, int line);
 /* nova_call_value 와 같지만 바이트코드 함수면 짧은 길로 (호스트가 매 프레임 부를 때) */
+/* 리스트 · 문자열 (글자) · dict (키) 를 리스트로 (새 참조). 다른 종류는 NULL */
+NovaList* nova_value_as_list(NovaValue v);
+/* 재귀에 쓸 C 스택 한도 (기본 512KB). 호스트 스레드 스택보다 넉넉히 작게 */
+void nova_set_max_stack_bytes(size_t bytes);
 NovaValue nova_call_value_quick(NovaEvaluator* eval, NovaValue callee, int argc, const NovaValue* argv);
 /* 네이티브 함수에서 NOVA 오류를 낸다 (try 로 잡을 수 있음) */
 void nova_raise(NovaEvaluator* eval, const char* msg);

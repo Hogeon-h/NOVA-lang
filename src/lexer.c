@@ -422,7 +422,7 @@ NovaToken nova_lexer_next(NovaLexer* lexer) {
             return make_token(lexer, match(lexer, '=') ? TOK_MINUS_EQ : TOK_MINUS, start, token_line);
         case '*':
             if (match(lexer, '=')) return make_token(lexer, TOK_STAR_EQ, start, token_line);
-            if (match(lexer, '*')) return make_token(lexer, TOK_DSTAR, start, token_line);
+            if (match(lexer, '*')) return make_token(lexer, match(lexer, '=') ? TOK_CARET_EQ : TOK_DSTAR, start, token_line);
             return make_token(lexer, TOK_STAR, start, token_line);
         case '/':
             if (match(lexer, '/')) {
@@ -432,7 +432,7 @@ NovaToken nova_lexer_next(NovaLexer* lexer) {
         case '%':
             return make_token(lexer, match(lexer, '=') ? TOK_PERCENT_EQ : TOK_PERCENT, start, token_line);
         case '^':
-            return make_token(lexer, TOK_CARET, start, token_line);
+            return make_token(lexer, match(lexer, '=') ? TOK_CARET_EQ : TOK_CARET, start, token_line);
         case '=':
             return make_token(lexer, match(lexer, '=') ? TOK_EQ : TOK_ASSIGN, start, token_line);
         case '!':

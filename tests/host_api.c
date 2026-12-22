@@ -201,6 +201,33 @@ int main(void) {
         if (!hok) goto cleanup;
     }
 
+    /* 순환 수거: 서로 가리키는 객체를 풀고, 호스트가 든 값은 evaluator 가 없어진 뒤에도 안전하다 */
+    {
+        NovaEvaluator g;
+        nova_evaluator_init(&g);
+        nova_host_set_gc_threshold(&g, 0);
+        NovaValue kept;
+        memset(&kept, 0, sizeof kept);
+        int gok = nova_host_eval_string(&g, "class A: pass\nmake pair():\n    a = A()\n    b = A()\n    a.o = b\n    b.o = a\n    return a\nfor i in range(50): pair()\n") &&
+                  nova_host_call_func(&g, "pair", 0, NULL, &kept) && kept.kind == VAL_INSTANCE;
+        int freed = nova_host_collect_garbage(&g);
+        int again = nova_host_collect_garbage(&g);
+        if (freed != 100 || again != 0) {
+            fprintf(stderr, "gc: freed %d then %d (want 100, 0)\n", freed, again);
+            gok = 0;
+        }
+        if (gok && kept.as.instance_val->prop_count != 1) gok = 0;
+        nova_evaluator_free(&g);
+        if (gok && kept.as.instance_val->prop_count == 1) {
+            nova_free_value(&kept.as.instance_val->prop_values[0]); /* 호스트가 순환을 직접 끊는다 */
+        }
+        nova_free_value(&kept);
+        if (!gok) {
+            fprintf(stderr, "gc: cycle collection test failed\n");
+            goto cleanup;
+        }
+    }
+
     ok = 1;
 
 cleanup:

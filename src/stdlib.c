@@ -581,16 +581,117 @@ static NovaValue n_enumerate(NovaEvaluator* eval, int argc, const NovaValue* arg
     NovaList* l;
     double start = 0;
     if (!want_args(eval, argc, 1, 2, "enumerate() takes a list and an optional start")) return nova_val_none();
-    if (!list_arg(eval, argv[0], &l, "enumerate() requires a list")) return nova_val_none();
     if (argc == 2 && !num_arg(eval, argv, 1, &start, "enumerate() start must be a number")) return nova_val_none();
+    l = nova_value_as_list(argv[0]);
+    if (!l) return fail(eval, "enumerate() requires a list, string or dict");
     NovaList* out = nova_list_new(l->count > 0 ? l->count : 1);
-    if (!out) return fail(eval, "Out of memory");
+    if (!out) {
+        nova_list_release(l);
+        return fail(eval, "Out of memory");
+    }
     for (int i = 0; i < l->count; i++) {
         NovaValue p = make_pair(nova_val_number(start + i), l->items[i]);
         nova_list_append(out, p);
         nova_free_value(&p);
     }
+    nova_list_release(l);
     return nova_val_list_take(out);
+}
+
+/* list(x): 목록으로 (문자열은 글자, dict 는 키) · reversed(x): 뒤집은 새 목록 · copy(x): 복사본 */
+static NovaValue n_list(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    if (!want_args(eval, argc, 0, 1, "list() takes at most 1 argument")) return nova_val_none();
+    NovaList* l = argc == 0 ? nova_list_new(1) : nova_value_as_list(argv[0]);
+    return l ? nova_val_list_take(l) : fail(eval, "list() requires a list, string or dict");
+}
+
+static NovaValue n_reversed(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    if (!want_args(eval, argc, 1, 1, "reversed() takes 1 argument")) return nova_val_none();
+    NovaList* l = nova_value_as_list(argv[0]);
+    if (!l) return fail(eval, "reversed() requires a list, string or dict");
+    NovaList* out = nova_list_new(l->count > 0 ? l->count : 1);
+    for (int i = l->count - 1; out && i >= 0; i--) nova_list_append(out, l->items[i]);
+    nova_list_release(l);
+    return out ? nova_val_list_take(out) : fail(eval, "Out of memory");
+}
+
+static NovaValue n_copy(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    if (!want_args(eval, argc, 1, 1, "copy() takes 1 argument")) return nova_val_none();
+    if (argv[0].kind == VAL_INSTANCE) return fail(eval, "copy() works on lists, dicts and plain values, not objects");
+    return nova_clone_value(argv[0]); /* 리스트 · dict 는 고칠 때 갈라진다 (CoW) */
+}
+
+/* int(x): 소수점 아래를 버린다 (숫자 · 숫자로 된 글 · True/False) */
+static NovaValue n_int(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    if (!want_args(eval, argc, 1, 1, "int() takes 1 argument")) return nova_val_none();
+    double d = 0;
+    if (argv[0].kind == VAL_NUMBER) {
+        d = argv[0].as.number_val;
+    } else if (argv[0].kind == VAL_BOOL) {
+        d = nova_is_truthy(argv[0]) ? 1 : 0;
+    } else if (argv[0].kind == VAL_STRING) {
+        const char* s = argv[0].as.string_val.chars ? argv[0].as.string_val.chars : "";
+        char* tail = NULL;
+        d = strtod(s, &tail);
+        while (*tail == ' ' || *tail == '\t' || *tail == '\n' || *tail == '\r') tail++;
+        if (tail == s || *tail || tail != s + argv[0].as.string_val.length) return fail(eval, "int() invalid numeric string");
+    } else {
+        return fail(eval, "int() requires a number or a string");
+    }
+    if (!isfinite(d)) return fail(eval, "int() cannot convert infinity or NaN");
+    d = trunc(d);
+    return nova_val_number(d == 0 ? 0 : d); /* -0 → 0 */
+}
+
+static NovaValue n_bool(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    if (!want_args(eval, argc, 1, 1, "bool() takes 1 argument")) return nova_val_none();
+    return nova_val_bool(nova_is_truthy(argv[0]));
+}
+
+/* ord("가") = 44032 · chr(44032) = "가" */
+static NovaValue n_ord(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    if (argc != 1 || argv[0].kind != VAL_STRING) return fail(eval, "ord() takes a one-character string");
+    const unsigned char* s = (const unsigned char*)argv[0].as.string_val.chars;
+    int len = argv[0].as.string_val.length;
+    if (len <= 0 || nova_utf8_char_len((const char*)s, len, 0) != len) return fail(eval, "ord() takes a one-character string");
+    long cp = len == 1 ? s[0] : len == 2 ? (s[0] & 0x1F) : len == 3 ? (s[0] & 0x0F) : (s[0] & 0x07);
+    for (int i = 1; i < len; i++) cp = (cp << 6) | (s[i] & 0x3F);
+    return nova_val_number((double)cp);
+}
+
+static NovaValue n_chr(NovaEvaluator* eval, int argc, const NovaValue* argv, void* u) {
+    (void)u;
+    double d;
+    if (!want_args(eval, argc, 1, 1, "chr() takes 1 argument")) return nova_val_none();
+    if (!num_arg(eval, argv, 0, &d, "chr() requires a number")) return nova_val_none();
+    if (!(d >= 1 && d <= 0x10FFFF) || d != floor(d) || (d >= 0xD800 && d <= 0xDFFF)) {
+        return fail(eval, "chr() needs a character code from 1 to 1114111");
+    }
+    unsigned long c = (unsigned long)d;
+    char b[4];
+    int n = 0;
+    if (c < 0x80) {
+        b[n++] = (char)c;
+    } else if (c < 0x800) {
+        b[n++] = (char)(0xC0 | (c >> 6));
+        b[n++] = (char)(0x80 | (c & 0x3F));
+    } else if (c < 0x10000) {
+        b[n++] = (char)(0xE0 | (c >> 12));
+        b[n++] = (char)(0x80 | ((c >> 6) & 0x3F));
+        b[n++] = (char)(0x80 | (c & 0x3F));
+    } else {
+        b[n++] = (char)(0xF0 | (c >> 18));
+        b[n++] = (char)(0x80 | ((c >> 12) & 0x3F));
+        b[n++] = (char)(0x80 | ((c >> 6) & 0x3F));
+        b[n++] = (char)(0x80 | (c & 0x3F));
+    }
+    return nova_val_string_n(b, n);
 }
 
 /* format(값, "형식"): f-string 의 {값:형식} 과 같음 */
@@ -661,6 +762,8 @@ void nova_stdlib_register(NovaEvaluator* eval) {
         {"flatten", n_flatten}, {"chunk", n_chunk}, {"zip", n_zip},
         {"set_union", n_set_union}, {"set_intersection", n_set_intersection},
         {"set_difference", n_set_difference},
+        {"list", n_list}, {"reversed", n_reversed}, {"copy", n_copy}, {"int", n_int}, {"bool", n_bool},
+        {"ord", n_ord}, {"chr", n_chr},
         {"enumerate", n_enumerate}, {"format", n_format}, {"isinstance", n_isinstance},
         {"error_type", n_error_type}, {"error_code", n_error_code},
     };
