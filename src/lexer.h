@@ -53,6 +53,8 @@ typedef enum {
     TOK_SLASH_EQ,    /* /= */
     TOK_DSLASH_EQ,   /* //= */
     TOK_PERCENT_EQ,  /* %= */
+    TOK_CARET_EQ,    /* ^= · **= */
+    TOK_IS,          /* is (렉서는 이름으로 주고 파서가 식 안에서만 만든다) */
     TOK_EQ,          /* == */
     TOK_NEQ,         /* != */
     TOK_LT,          /* < */

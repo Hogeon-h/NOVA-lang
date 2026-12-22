@@ -1,0 +1,26 @@
+# make depth-test: 최적화 빌드에서 재귀가 한도 (1000) 가까이까지 되는지 (C 스택을 너무 쓰면 여기서 걸린다)
+make plain(n):
+    if n == 0: return 0
+    return plain(n - 1) + 1
+
+make through_builtin(n):
+    if n == 0: return 0
+    return max([through_builtin(n - 1), 0])
+
+class Walker:
+    make walk(self, n):
+        if n == 0: return 0
+        return self.walk(n - 1) + 1
+
+make in_try(n):
+    if n == 0: return 0
+    try:
+        return in_try(n - 1)
+    finally:
+        pass
+
+print(plain(950), through_builtin(950), Walker().walk(950), in_try(950))
+try:
+    plain(5000)
+catch e:
+    print(e)

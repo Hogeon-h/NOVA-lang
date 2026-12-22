@@ -270,12 +270,15 @@ struct NovaStmt {
             NovaStmt** methods;
             int method_count;
             NovaExpr* base; /* class B(A): 의 A (없으면 NULL) */
+            NovaStmt** vars; /* 클래스 변수: 몸체의 이름 = 값 (STMT_ASSIGN) */
+            int var_count;
         } class_def;
         struct {
             NovaExpr* subject;
             NovaExpr*** patterns; /* case 마다 패턴 목록 (case _ 는 0 개) */
             int* pattern_counts;
             NovaStmt** bodies;
+            NovaExpr** guards;    /* case 패턴 if 조건: (없으면 NULL) */
             int case_count;
         } match_stmt;
         struct {

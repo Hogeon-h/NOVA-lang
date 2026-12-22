@@ -18,6 +18,7 @@ static void nova_class_release(NovaClass* cls) {
     nova_env_release(cls->closure);
     if (cls->decl) nova_free_stmt((NovaStmt*)cls->decl);
     NovaClass* base = cls->base;
+    if (cls->vars) nova_dict_release(cls->vars);
     free(cls);
     nova_class_release(base);
 }
@@ -499,6 +500,60 @@ static int nova_value_self_refs(const NovaValue* v, const NovaEnv* env, int dept
     return n;
 }
 
+/* 값 하나 안에서 cls 를 붙잡고 있는 참조 수 (그 클래스의 객체 · 물려받은 클래스). 모르면 -1 */
+static int nova_value_class_refs(const NovaValue* v, const NovaClass* cls, int depth, int* budget) {
+    if (--*budget < 0) return -1;
+    if (depth >= 8) return 0;
+    const NovaValue* items = NULL;
+    int count = 0, n = 0;
+    if (v->kind == VAL_CLASS && v->as.class_val) return v->as.class_val == cls ? 1 : 0;
+    if (v->kind == VAL_LIST && v->as.list_val && v->as.list_val->ref_count == 1) {
+        items = v->as.list_val->items;
+        count = v->as.list_val->count;
+    } else if (v->kind == VAL_DICT && v->as.dict_val && v->as.dict_val->ref_count == 1) {
+        items = v->as.dict_val->values;
+        count = v->as.dict_val->count;
+    } else if (v->kind == VAL_INSTANCE && v->as.instance_val && v->as.instance_val->ref_count == 1) {
+        n = v->as.instance_val->klass == cls ? 1 : 0;
+        items = v->as.instance_val->prop_values;
+        count = v->as.instance_val->prop_count;
+    }
+    for (int i = 0; i < count; i++) {
+        int k = nova_value_class_refs(&items[i], cls, depth + 1, budget);
+        if (k < 0) return -1;
+        n += k;
+    }
+    return n;
+}
+
+/* env 의 i 번째 칸 클래스가 앞 칸에도 있는지 (B2 = B 처럼 이름이 둘). 두 번 세면 아직 쓰는 것을 지울 수 있다 */
+static int nova_env_class_seen(const NovaEnv* env, int i) {
+    for (int j = 0; j < i; j++) {
+        if (env->values[j].kind == VAL_CLASS && env->values[j].as.class_val == env->values[i].as.class_val) return 1;
+    }
+    return 0;
+}
+
+/* env 의 변수들 (그 안의 객체 · 자식 클래스 · 클래스 변수 포함) 이 cls 를 붙잡은 수 */
+static int nova_env_class_refs(const NovaEnv* env, const NovaClass* cls, int* budget) {
+    int n = 0;
+    for (int i = 0; i < env->count; i++) {
+        const NovaValue* v = &env->values[i];
+        int k = nova_value_class_refs(v, cls, 0, budget);
+        if (k < 0) return -1;
+        n += k;
+        const NovaClass* c = v->kind == VAL_CLASS ? v->as.class_val : NULL;
+        if (!c || c->closure != env || nova_env_class_seen(env, i)) continue;
+        if (c->base == cls) n++;
+        for (int j = 0; c->vars && j < c->vars->count; j++) {
+            k = nova_value_class_refs(&c->vars->values[j], cls, 0, budget);
+            if (k < 0) return -1;
+            n += k;
+        }
+    }
+    return n;
+}
+
 /* env 안에 저장된 것 중 자기 자신(env)을 클로저로 잡고 있는 개수 (모르면 -1).
    deep = 0 이면 칸에 바로 든 함수 · class 만 (참조가 줄 때마다 부르므로 싸게), 1 이면 리스트 · dict · 객체 안까지 */
 static int nova_env_self_refs(const NovaEnv* env, int deep) {
@@ -510,6 +565,14 @@ static int nova_env_self_refs(const NovaEnv* env, int deep) {
         if (v->kind == VAL_CLASS && v->as.class_val &&
             v->as.class_val->closure == env && v->as.class_val->ref_count == 1) {
             n++;
+            continue;
+        }
+        if (deep && v->kind == VAL_CLASS && v->as.class_val && v->as.class_val->closure == env) {
+            if (nova_env_class_seen(env, i)) continue;
+            /* 이 함수 안에서 만든 객체 · 자식 클래스만 붙잡고 있으면 역시 순환 */
+            int held_here = nova_env_class_refs(env, v->as.class_val, &budget);
+            if (held_here < 0) return -1;
+            if (v->as.class_val->ref_count == held_here) n++;
             continue;
         }
         if (!deep) {
@@ -543,6 +606,15 @@ static void nova_env_break_cycle_impl(NovaEnv* env, int deep, int held) {
     if (!deep && env->ref_count > env->count) return;
     if (env->ref_count - held == nova_env_self_refs(env, deep)) {
         env->ref_count++; /* 비우는 동안 해제되지 않게 */
+        for (int i = 0; deep && i < env->count; i++) {
+            /* 클래스 ↔ 클래스 변수의 순환을 먼저 끊는다 */
+            NovaClass* cls = env->values[i].kind == VAL_CLASS ? env->values[i].as.class_val : NULL;
+            if (cls && cls->closure == env && cls->vars) {
+                NovaDict* vars = cls->vars;
+                cls->vars = NULL;
+                nova_dict_release(vars);
+            }
+        }
         nova_env_clear_entries(env);
         env->ref_count--;
         if (env->ref_count == 0) {

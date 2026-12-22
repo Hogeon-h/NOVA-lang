@@ -121,26 +121,34 @@ class Gen:
             if kind > 0.4:
                 out += [f"{p}finally:"] + self.block(scope, indent + 4, depth + 1, in_loop)
             return out
-        if c < 0.9:
+        if c < 0.89:
             v = self.r.choice(scope) if scope else "n"
             if v not in scope:
                 scope.append(v)
             return [f"{p}make inner():", f"{p}    nonlocal {v}" if self.r.random() < 0.5 else f"{p}    pass",
                     f"{p}    {v} = {self.expr(scope, 2)}", f"{p}    return {v}", f"{p}inner()"]
-        if c < 0.94:
+        if c < 0.925:
             v = self.r.choice(["fs", "acc"])
             if v not in scope:
                 scope.append(v)
             return [f"{p}{v} = []", f"{p}push({v}, lambda: {self.name(scope)})", f"{p}print({v}[0]())"]
-        if c < 0.97:
+        if c < 0.96:
             v = "o"
             if v not in scope:
                 scope.append(v)
             return [f"{p}{v} = Box({self.expr(scope)})"]
+        if self.r.random() < 0.8:
+            a, b = self.name(scope), self.name(scope)
+            return [self.r.choice([
+                f"{p}{a} = {b} = {self.expr(scope)}", f"{p}if {self.expr(scope)}: {a} = {self.expr(scope)}",
+                f"{p}print({self.expr(scope)} is {self.expr(scope)}, {a} is not None, sep='|')",
+                f"{p}Box.total += 1", f"{p}{a}.total += {self.expr(scope)}", f"{p}print({a}.total)", f"{p}{a} ^= 2",
+                f"{p}{a}.extend({self.expr(scope)})", f"{p}{a}.log += [{self.expr(scope)}]", f"{p}{a}.log.push({b})",
+                f"{p}match {a}:\n{p}    case 1 | 2: print('m')\n{p}    case _ if {self.expr(scope)}: print('g')"])]
         return [f"{p}throw {self.expr(scope)}"]
 
     def program(self):
-        out = ["class Box:", "    make init(self, v):", "        self.v = v",
+        out = ["class Box:", "    total = 0", "    log = []", "    make init(self, v):", "        self.v = v",
                "    make get(self):", "        return self.v", ""]
         for fi in range(self.r.randint(1, 4)):
             params = self.r.sample(["a", "b", "c"], self.r.randint(0, 3))

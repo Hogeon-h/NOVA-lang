@@ -53,6 +53,7 @@ struct NovaClass {
     const NovaStmt* decl; /* STMT_CLASS_DEF */
     int ref_count;
     NovaClass* base;      /* class B(A): 의 A (없으면 NULL) */
+    NovaDict* vars;       /* 클래스 변수 (이름 → 값). 없으면 NULL */
 };
 
 struct NovaInstance {
@@ -145,6 +146,8 @@ void nova_evaluator_free(NovaEvaluator* eval);
 NovaValue nova_eval_program(NovaEvaluator* eval, const NovaProgram* program);
 NovaValue nova_call_value(NovaEvaluator* eval, NovaValue callee, int argc, const NovaValue* argv, int line);
 /* nova_call_value 와 같지만 바이트코드 함수면 짧은 길로 (호스트가 매 프레임 부를 때) */
+/* 리스트 · 문자열 (글자) · dict (키) 를 리스트로 (새 참조). 다른 종류는 NULL */
+NovaList* nova_value_as_list(NovaValue v);
 /* 재귀에 쓸 C 스택 한도 (기본 512KB). 호스트 스레드 스택보다 넉넉히 작게 */
 void nova_set_max_stack_bytes(size_t bytes);
 NovaValue nova_call_value_quick(NovaEvaluator* eval, NovaValue callee, int argc, const NovaValue* argv);
