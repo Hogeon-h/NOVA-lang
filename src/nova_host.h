@@ -2,6 +2,7 @@
 #define NOVA_HOST_H
 
 #include "eval.h"
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -30,6 +31,10 @@ int nova_host_get_string(const NovaEvaluator* eval, const char* name, const char
 /* NOVA로 정의된 make 함수/호출 가능 객체 호출 (예: on_update, on_collision) */
 int nova_host_call_func(NovaEvaluator* eval, const char* func_name,
                         int argc, const NovaValue* argv, NovaValue* out_result);
+
+/* 스크립트 재귀에 쓸 C 스택 한도 (바이트, 기본 512KB). 넘으면 NOVA 오류로 멈춘다.
+   모든 evaluator 에 같이 적용되므로 프로그램 시작 때 한 번, 가장 작은 스레드 스택의 절반쯤으로 */
+void nova_host_set_max_stack(size_t bytes);
 
 /* 매 프레임 부르는 함수용 (on_update 등): 이름 찾기를 한 번만 하고 손잡이(handle)로 부른다.
    손잡이는 이름을 기억한다: 스크립트를 다시 읽어 함수가 바뀌어도 새 함수를 부른다.

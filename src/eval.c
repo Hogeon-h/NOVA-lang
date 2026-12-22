@@ -80,7 +80,7 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
 static NOVA_NOINLINE NovaExecResult exec_for_lazy_range(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt, const NovaExpr* call);
 static NOVA_NOINLINE NovaExecResult exec_assign(NovaEvaluator* eval, NovaEnv* env, const NovaStmt* stmt);
 static int call_has_named_args(const NovaExpr* call);
-static void nova_exec_import(NovaEvaluator* eval, const char* path, int line);
+static NOVA_NOINLINE void nova_exec_import(NovaEvaluator* eval, const char* path, int line);
 static int env_has_const(const NovaEnv* env, const char* name, int len);
 static void env_mark_const(NovaEnv* env, const char* name, int len);
 static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr);
@@ -2432,6 +2432,15 @@ static void env_cache_free(NovaEvaluator* eval) {
 #define NOVA_MAX_STACK_BYTES (512 * 1024)
 #endif
 #endif
+/* 실행 중에 바꿀 수 있는 한도 (nova_host_set_max_stack). 모든 evaluator 가 같이 쓴다: 스레드를 만들기 전에 정한다 */
+static ptrdiff_t nova_max_stack_bytes = NOVA_MAX_STACK_BYTES;
+
+void nova_set_max_stack_bytes(size_t bytes) {
+    if (bytes < 64 * 1024) bytes = 64 * 1024;
+    if (bytes > (size_t)1024 * 1024 * 1024) bytes = (size_t)1024 * 1024 * 1024;
+    nova_max_stack_bytes = (ptrdiff_t)bytes;
+}
+
 #ifndef NOVA_MAX_RANGE_ITEMS
 #define NOVA_MAX_RANGE_ITEMS 10000000L
 #endif
@@ -2472,7 +2481,7 @@ static NovaValue call_value_checked(NovaEvaluator* eval, NovaValue callee,
     }
     ptrdiff_t used = eval->stack_base - here;
     if (used < 0) used = -used; /* 스택이 위로 자라는 환경도 */
-    if (eval->call_depth >= NOVA_MAX_CALL_DEPTH || used > (ptrdiff_t)NOVA_MAX_STACK_BYTES) {
+    if (eval->call_depth >= NOVA_MAX_CALL_DEPTH || used > nova_max_stack_bytes) {
         runtime_error(eval, line, "Maximum recursion depth exceeded");
         return nova_val_none();
     }
@@ -3450,7 +3459,14 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
             static const char* names[] = {"", "sorted", "sort", "min", "max"};
             NovaValue keyfn = nova_val_none();
             int reverse = 0, npos = 0;
-            NovaValue pos[64];
+            /* 인자 안에서 다시 재귀할 수 있으니 스택에는 조금만 (min(a, b, c, d) 까지), 많으면 힙 */
+            NovaValue pos_buf[4];
+            int pos_cap = expr->as.call.arg_count > 4 ? expr->as.call.arg_count : 4;
+            NovaValue* pos = pos_cap > 4 ? (NovaValue*)malloc(sizeof(NovaValue) * (size_t)pos_cap) : pos_buf;
+            if (!pos) {
+                runtime_error(eval, expr->line, "Out of memory");
+                return nova_val_none();
+            }
             int bad = 0;
             for (int i = 0; i < expr->as.call.arg_count && !eval->had_error; i++) {
                 const char* an = expr->as.call.arg_names ? expr->as.call.arg_names[i] : NULL;
@@ -3465,7 +3481,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
                 } else if (an && strcmp(an, "reverse") == 0 && which <= 2) {
                     reverse = is_truthy(v);
                     nova_free_value(&v);
-                } else if (!an && npos < 64) {
+                } else if (!an && npos < pos_cap) {
                     pos[npos++] = v;
                 } else {
                     nova_free_value(&v);
@@ -3522,6 +3538,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
                 }
             }
             for (int i = 0; i < npos; i++) nova_free_value(&pos[i]);
+            if (pos != pos_buf) free(pos);
             nova_free_value(&keyfn);
             return res;
         }
@@ -6486,7 +6503,7 @@ static void env_mark_const(NovaEnv* env, const char* name, int len) {
 
 /* ---- import "파일.nova" ---- */
 /* 호스트가 정한 폴더(nova_host_set_import_dir) 안의 파일만. 절대 경로 · .. 는 막는다 (모드 스크립트가 아무 파일이나 못 읽게) */
-static void nova_exec_import(NovaEvaluator* eval, const char* path, int line) {
+static NOVA_NOINLINE void nova_exec_import(NovaEvaluator* eval, const char* path, int line) {
     if (!eval->import_dir) {
         runtime_error(eval, line, "import is disabled (the host has not set an import folder)");
         return;

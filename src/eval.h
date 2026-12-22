@@ -145,6 +145,8 @@ void nova_evaluator_free(NovaEvaluator* eval);
 NovaValue nova_eval_program(NovaEvaluator* eval, const NovaProgram* program);
 NovaValue nova_call_value(NovaEvaluator* eval, NovaValue callee, int argc, const NovaValue* argv, int line);
 /* nova_call_value 와 같지만 바이트코드 함수면 짧은 길로 (호스트가 매 프레임 부를 때) */
+/* 재귀에 쓸 C 스택 한도 (기본 512KB). 호스트 스레드 스택보다 넉넉히 작게 */
+void nova_set_max_stack_bytes(size_t bytes);
 NovaValue nova_call_value_quick(NovaEvaluator* eval, NovaValue callee, int argc, const NovaValue* argv);
 /* 네이티브 함수에서 NOVA 오류를 낸다 (try 로 잡을 수 있음) */
 void nova_raise(NovaEvaluator* eval, const char* msg);

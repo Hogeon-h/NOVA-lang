@@ -389,3 +389,7 @@ int nova_host_call_numbers(NovaEvaluator* eval, NovaHostFunc* fn,
     nova_free_value(&res);
     return 1;
 }
+
+void nova_host_set_max_stack(size_t bytes) {
+    nova_set_max_stack_bytes(bytes);
+}

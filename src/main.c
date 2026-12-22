@@ -1,3 +1,6 @@
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "nova_host.h"
 #include <limits.h>
 #include <stdint.h>
@@ -5,6 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#endif
 
 /* MSVC 에는 S_ISDIR 가 없다 */
 #if !defined(S_ISDIR) && defined(_S_IFMT) && defined(_S_IFDIR)
@@ -102,7 +108,20 @@ static char* read_file_all(const char* path) {
     return buffer;
 }
 
+/* CLI 는 메인 스레드 스택 크기를 알 수 있으니 그 절반까지 재귀에 쓴다 (리눅스 · 맥 기본 8MB → 4MB).
+   윈도우 메인 스레드는 1MB 라 기본값 (512KB) 그대로 */
+static void raise_stack_limit(void) {
+#if !defined(_WIN32)
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_STACK, &rl) != 0) return;
+    size_t bytes = (size_t)8 * 1024 * 1024;
+    if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < (rlim_t)bytes) bytes = (size_t)rl.rlim_cur;
+    nova_host_set_max_stack(bytes / 2);
+#endif
+}
+
 int main(int argc, char** argv) {
+    raise_stack_limit();
     /* nova [--max-steps N] <script.nova> */
     long long max_steps = 0;
     int ai = 1;
