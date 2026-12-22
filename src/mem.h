@@ -45,6 +45,10 @@ void nova_heap_maybe_collect(NovaHeap* heap);
 void nova_gc_track_instance(NovaInstance* inst);
 void nova_gc_track_class(NovaClass* cls);
 
+/* 객체 만들기 · 속성 늘리기. add 는 val 의 소유권을 받는다 (실패하면 0, val 은 부른 쪽이 놓는다) */
+NovaInstance* nova_instance_new(NovaClass* cls);
+int nova_instance_add_prop(NovaInstance* inst, const char* name, int len, NovaValue val);
+
 char* nova_dup_n(const char* s, int len);
 
 void nova_func_decl_retain(const NovaStmt* decl);
@@ -81,6 +85,34 @@ NovaValue nova_val_dict_take(NovaDict* d);
 /* 자주 부르는 작은 값 함수의 인라인 버전.
    공개 함수(nova_val_number 등)는 mem.c 에 그대로 있다 (호스트 · GRIDLINE 용 ABI 유지).
    엔진 안쪽 파일만 아래 매크로로 인라인 버전을 쓴다. mem.c 는 NOVA_MEM_NO_INLINE 을 켜고 실제 함수를 정의한다 */
+#include <stdint.h>
+#include <string.h>
+/* 길이가 같은 두 이름이 같은지. 이름은 짧아서 memcmp 를 부르는 것보다 바로 비교하는 게 빠르다 */
+static inline int nova_name_same(const char* a, const char* b, int len) {
+    size_t n = (size_t)len;
+    if (n >= 8) {
+        uint64_t x, y;
+        if (n > 16) return memcmp(a, b, n) == 0;
+        memcpy(&x, a, 8);
+        memcpy(&y, b, 8);
+        if (x != y) return 0;
+        memcpy(&x, a + n - 8, 8);
+        memcpy(&y, b + n - 8, 8);
+        return x == y;
+    }
+    if (n >= 4) {
+        uint32_t x, y;
+        memcpy(&x, a, 4);
+        memcpy(&y, b, 4);
+        if (x != y) return 0;
+        memcpy(&x, a + n - 4, 4);
+        memcpy(&y, b + n - 4, 4);
+        return x == y;
+    }
+    for (size_t i = 0; i < n; i++) if (a[i] != b[i]) return 0;
+    return 1;
+}
+
 #ifndef NOVA_MEM_NO_INLINE
 #include <string.h>
 
@@ -110,12 +142,22 @@ static inline NovaValue nova_val_number_inl(double n) {
 /* None · bool · 숫자는 참조 카운트가 없어서 복사 · 해제가 그냥 값 복사다 */
 static inline NovaValue nova_clone_value_inl(NovaValue src) {
     if (src.kind == VAL_NONE || src.kind == VAL_BOOL || src.kind == VAL_NUMBER) return src;
+    if (src.kind == VAL_INSTANCE && src.as.instance_val && src.as.instance_val->ref_count > 0) {
+        src.as.instance_val->ref_count++;
+        return src;
+    }
     return nova_clone_value(src);
 }
 
 static inline void nova_free_value_inl(NovaValue* val) {
     if (!val) return;
     if (val->kind == VAL_NONE || val->kind == VAL_BOOL || val->kind == VAL_NUMBER) {
+        val->kind = VAL_NONE;
+        return;
+    }
+    if (val->kind == VAL_INSTANCE && val->as.instance_val && val->as.instance_val->ref_count > 1) {
+        val->as.instance_val->ref_count--;
+        memset(val, 0, sizeof *val);
         val->kind = VAL_NONE;
         return;
     }

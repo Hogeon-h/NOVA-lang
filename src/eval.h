@@ -65,6 +65,10 @@ struct NovaClass {
     NovaClass* base;      /* class B(A): 의 A (없으면 NULL) */
     NovaDict* vars;       /* 클래스 변수 (이름 → 값). 없으면 NULL */
     NovaGcLink gc;
+    /* 객체들이 같이 쓰는 속성 이름 (i 번째로 생긴 속성의 이름). 한번 넣으면 안 바뀌고 클래스가 놓는다 */
+    char** shape;
+    int shape_count;
+    int prop_guess;       /* 지난 객체가 init 뒤에 가진 속성 수: 다음 객체의 자리를 미리 잡는다 */
 };
 
 struct NovaInstance {
@@ -75,6 +79,8 @@ struct NovaInstance {
     int prop_capacity;
     int ref_count;
     NovaGcLink gc;
+    int props_inline;     /* 속성 배열이 이 객체와 한 덩어리인지 (따로 free 하면 안 됨) */
+    int in_shape;         /* 지금까지의 속성 이름이 전부 klass->shape 의 앞부분과 같은지 */
 };
 
 struct NovaValue {

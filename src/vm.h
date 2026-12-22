@@ -78,9 +78,17 @@ typedef enum {
     OP_CALL_METHOD,  /* argc line                 */
     OP_INDEX_L,      /* slot ki i line            : 지역[상수 · 지역] 을 복사 없이 (ki: 1 지역, 2 숫자, 3 문자열) */
     OP_INDEX_SET_L,  /* slot ki i ptr(stmt)       : 지역[상수 · 지역] = 값 (CoW 는 원래처럼) */
-    OP_CHECK_LOCAL   /* slot line                 : 그 변수가 있는지만 (없으면 원래와 같은 오류) */
+    OP_CHECK_LOCAL,  /* slot line                 : 그 변수가 있는지만 (없으면 원래와 같은 오류) */
+    OP_BUILTIN,      /* 번호 argc ptr(EXPR_CALL)  : 인자를 꺼내 내장 함수 (len · min · abs …) 계산 */
+    OP_LEN_VAR,      /* slot ptr(EXPR_CALL)       : len(변수) 를 복사 없이 */
+    OP_PUSH_CHECK,   /* slot ptr(대상) fallback   : 대상이 리스트면 [리스트] 를 쌓음, 아니면 점프 */
+    OP_PUSH,         /* slot ptr(대상) line       : [리스트, 값] → 대상에 값을 붙이고 [None] */
+    OP_LOAD_FN,      /* ptr(EXPR_VAR)             : 바로 부를 함수를 빌린 표시로 (참조 카운트 없이). 다른 값이면 OP_LOAD_NAME 과 같음 */
+    OP_CALL_FN       /* argc line                 : OP_LOAD_FN 으로 실은 것을 부른다 */
 } NovaOp;
 
+/* 스택에만 있는 값: 빌린 함수 (놓을 것이 없어서 nova_free_value 가 그냥 지나간다) */
+#define VM_KIND_BORROWED_FN ((NovaValueKind)1000)
 enum { VM_K_STACK = 0, VM_K_LOCAL = 1, VM_K_CONST = 2, VM_K_STR = 3 };
 
 typedef struct {
@@ -522,6 +530,104 @@ static void vm_fallback_expr(VmCompiler* k, const NovaExpr* e) {
 }
 
 
+/* 변수.메서드(인자...) */
+static void vm_var_method_call(VmCompiler* k, const NovaExpr* e) {
+    const NovaExpr* callee = e->as.call.callee;
+    const NovaExpr* t = callee->as.prop.target;
+    int base_depth = k->depth;
+    int n = e->as.call.arg_count;
+    vm_emit(k, OP_METHOD_CHECK);
+    vm_emit(k, vm_find_slot(k->c, t->as.ident.start, t->as.ident.length));
+    vm_emit(k, vm_ptr(k, e));
+    int to_fallback = vm_emit(k, 0);
+    vm_stack(k, 2);
+    for (int i = 0; i < n; i++) vm_expr(k, e->as.call.args[i]);
+    vm_emit(k, OP_CALL_METHOD);
+    vm_emit(k, n);
+    vm_emit(k, e->line);
+    vm_stack(k, -(n + 2) + 1);
+    vm_emit(k, OP_JUMP);
+    int to_end = vm_emit(k, 0);
+    if (k->ok) k->c->code[to_fallback] = k->c->code_len;
+    k->depth = base_depth;
+    vm_fallback_expr(k, e);
+    if (k->ok) k->c->code[to_end] = k->c->code_len;
+}
+
+/* VM 이 바로 계산하는 내장 함수 (번호는 k_call_chain_builtins 의 순서 + 1). 아니면 0 */
+enum { VM_B_TYPE = 2, VM_B_STR = 3, VM_B_MIN = 9, VM_B_MAX = 10, VM_B_ABS = 11, VM_B_FLOOR = 12, VM_B_ROUND = 13,
+       VM_B_CEIL = 14, VM_B_LEN = 19, VM_B_PUSH = 20 };
+static int vm_builtin_id(const NovaExpr* e) {
+    const NovaExpr* callee = e->as.call.callee;
+    if (!callee || callee->kind != EXPR_VAR || !vm_plain_call(e)) return 0;
+    int id = is_call_chain_builtin(callee->as.ident.start, callee->as.ident.length);
+    int n = e->as.call.arg_count;
+    switch (id) {
+        case VM_B_TYPE: case VM_B_STR: case VM_B_ABS: case VM_B_FLOOR: case VM_B_CEIL: case VM_B_LEN:
+            return n == 1 ? id : 0;
+        case VM_B_ROUND: return n == 1 || n == 2 ? id : 0;
+        case VM_B_MIN: case VM_B_MAX: return n >= 1 && n <= 4 ? id : 0;
+        case VM_B_PUSH: return n == 2 ? id : 0;
+        default: return 0;
+    }
+}
+
+/* 이 식을 계산하는 동안 스크립트의 다른 코드 (함수 · 메서드 · 내포) 가 절대 안 도는지 */
+static int vm_expr_runs_no_code(const NovaExpr* e) {
+    if (!e) return 0;
+    switch (e->kind) {
+        case EXPR_LITERAL_NUMBER: case EXPR_LITERAL_STRING: case EXPR_LITERAL_BOOL: case EXPR_LITERAL_NONE: case EXPR_VAR:
+            return 1;
+        case EXPR_UNARY:
+            return vm_expr_runs_no_code(e->as.unary.right);
+        case EXPR_BINARY:
+            return vm_expr_runs_no_code(e->as.binary.left) && vm_expr_runs_no_code(e->as.binary.right);
+        case EXPR_INDEX:
+            return vm_expr_runs_no_code(e->as.index.target) && vm_expr_runs_no_code(e->as.index.index);
+        case EXPR_GET_PROP:
+            return vm_expr_runs_no_code(e->as.prop.target);
+        case EXPR_CALL: {
+            int id = vm_builtin_id(e);
+            if (!id || id == VM_B_PUSH) return 0;
+            for (int i = 0; i < e->as.call.arg_count; i++)
+                if (!vm_expr_runs_no_code(e->as.call.args[i])) return 0;
+            return 1;
+        }
+        default:
+            return 0;
+    }
+}
+
+/* push 의 대상: 변수 또는 변수.속성 이면 그 변수의 칸 (-1 = 이름으로), 아니면 -2 */
+static int vm_push_base(VmCompiler* k, const NovaExpr* t) {
+    const NovaExpr* var = t && t->kind == EXPR_GET_PROP ? t->as.prop.target : t;
+    if (!var || var->kind != EXPR_VAR) return -2;
+    return vm_find_slot(k->c, var->as.ident.start, var->as.ident.length);
+}
+
+/* xs.push(v) · push(xs, v). 대상이 리스트가 아니면 원래 실행기로 */
+static void vm_push_call(VmCompiler* k, const NovaExpr* e, const NovaExpr* target, const NovaExpr* item) {
+    int base = vm_push_base(k, target);
+    int depth = k->depth;
+    vm_emit(k, OP_PUSH_CHECK);
+    vm_emit(k, base);
+    vm_emit(k, vm_ptr(k, target));
+    int to_fallback = vm_emit(k, 0);
+    vm_stack(k, 1);
+    vm_expr(k, item);
+    vm_emit(k, OP_PUSH);
+    vm_emit(k, base);
+    vm_emit(k, vm_ptr(k, target));
+    vm_emit(k, e->line);
+    vm_stack(k, -1);
+    vm_emit(k, OP_JUMP);
+    int to_end = vm_emit(k, 0);
+    if (k->ok) k->c->code[to_fallback] = k->c->code_len;
+    k->depth = depth;
+    vm_fallback_expr(k, e);
+    if (k->ok) k->c->code[to_end] = k->c->code_len;
+}
+
 static void vm_expr(VmCompiler* k, const NovaExpr* e) {
     if (!k->ok) return;
     if (!e) {
@@ -665,37 +771,80 @@ static void vm_expr(VmCompiler* k, const NovaExpr* e) {
         }
         case EXPR_CALL: {
             const NovaExpr* callee = e->as.call.callee;
+            int bid = vm_builtin_id(e);
+            if (bid == VM_B_PUSH) {
+                if (vm_push_base(k, e->as.call.args[0]) != -2) {
+                    vm_push_call(k, e, e->as.call.args[0], e->as.call.args[1]);
+                    return;
+                }
+            } else if (bid == VM_B_LEN && e->as.call.args[0] && e->as.call.args[0]->kind == EXPR_VAR) {
+                const NovaExpr* var = e->as.call.args[0];
+                vm_emit(k, OP_LEN_VAR);
+                vm_emit(k, vm_find_slot(k->c, var->as.ident.start, var->as.ident.length));
+                vm_emit(k, vm_ptr(k, e));
+                vm_stack(k, 1);
+                return;
+            } else if (bid) {
+                int n = e->as.call.arg_count;
+                for (int i = 0; i < n; i++) vm_expr(k, e->as.call.args[i]);
+                vm_emit(k, OP_BUILTIN);
+                vm_emit(k, bid);
+                vm_emit(k, n);
+                vm_emit(k, vm_ptr(k, e));
+                vm_stack(k, 1 - n);
+                return;
+            }
+            if (callee && callee->kind == EXPR_GET_PROP && callee->as.prop.name_length == 4 &&
+                memcmp(callee->as.prop.name_start, "push", 4) == 0 && e->as.call.arg_count == 1 &&
+                vm_plain_call(e) && vm_push_base(k, callee->as.prop.target) != -2) {
+                /* 객체의 자기 push 메서드면: 아래에서 OP_METHOD_CHECK 를 거쳐야 빠르다 → 변수.push 만 두 길을 다 둔다 */
+                if (callee->as.prop.target->kind == EXPR_GET_PROP) {
+                    vm_push_call(k, e, callee->as.prop.target, e->as.call.args[0]);
+                    return;
+                }
+                int base = vm_push_base(k, callee->as.prop.target);
+                int depth = k->depth;
+                vm_emit(k, OP_PUSH_CHECK);
+                vm_emit(k, base);
+                vm_emit(k, vm_ptr(k, callee->as.prop.target));
+                int to_method = vm_emit(k, 0);
+                vm_stack(k, 1);
+                vm_expr(k, e->as.call.args[0]);
+                vm_emit(k, OP_PUSH);
+                vm_emit(k, base);
+                vm_emit(k, vm_ptr(k, callee->as.prop.target));
+                vm_emit(k, e->line);
+                vm_stack(k, -1);
+                vm_emit(k, OP_JUMP);
+                int to_end = vm_emit(k, 0);
+                if (k->ok) k->c->code[to_method] = k->c->code_len;
+                k->depth = depth;
+                vm_var_method_call(k, e);
+                if (k->ok) k->c->code[to_end] = k->c->code_len;
+                return;
+            }
             /* 변수.메서드(인자): 인스턴스의 메서드면 바로, 아니면 (리스트 · 문자열 메서드 등) 원래 실행기로 */
             if (callee && callee->kind == EXPR_GET_PROP && callee->as.prop.target &&
                 callee->as.prop.target->kind == EXPR_VAR && vm_plain_call(e)) {
-                const NovaExpr* t = callee->as.prop.target;
-                int base_depth = k->depth;
-                int n = e->as.call.arg_count;
-                vm_emit(k, OP_METHOD_CHECK);
-                vm_emit(k, vm_find_slot(k->c, t->as.ident.start, t->as.ident.length));
-                vm_emit(k, vm_ptr(k, e));
-                int to_fallback = vm_emit(k, 0);
-                vm_stack(k, 2);
-                for (int i = 0; i < n; i++) vm_expr(k, e->as.call.args[i]);
-                vm_emit(k, OP_CALL_METHOD);
-                vm_emit(k, n);
-                vm_emit(k, e->line);
-                vm_stack(k, -(n + 2) + 1);
-                vm_emit(k, OP_JUMP);
-                int to_end = vm_emit(k, 0);
-                if (k->ok) k->c->code[to_fallback] = k->c->code_len;
-                k->depth = base_depth;
-                vm_fallback_expr(k, e);
-                if (k->ok) k->c->code[to_end] = k->c->code_len;
+                vm_var_method_call(k, e);
                 return;
             }
             /* 내장 함수 (print · len · push …) 와 메서드 호출은 원래 실행기의 빠른 길이 따로 있다 */
             if (callee && callee->kind == EXPR_VAR && vm_plain_call(e) &&
                 !is_call_chain_builtin(callee->as.ident.start, callee->as.ident.length)) {
                 int n = e->as.call.arg_count;
-                vm_expr(k, callee);
+                /* 인자를 계산하는 동안 아무 함수도 안 불리면, 부를 함수의 이름이 그 사이에 바뀔 수 없다 → 빌려도 된다 */
+                int borrow = vm_find_slot(k->c, callee->as.ident.start, callee->as.ident.length) < 0;
+                for (int i = 0; borrow && i < n; i++) borrow = vm_expr_runs_no_code(e->as.call.args[i]);
+                if (borrow) {
+                    vm_emit(k, OP_LOAD_FN);
+                    vm_emit(k, vm_ptr(k, callee));
+                    vm_stack(k, 1);
+                } else {
+                    vm_expr(k, callee);
+                }
                 for (int i = 0; i < n; i++) vm_expr(k, e->as.call.args[i]);
-                vm_emit(k, OP_CALL);
+                vm_emit(k, borrow ? OP_CALL_FN : OP_CALL);
                 vm_emit(k, n);
                 vm_emit(k, e->line);
                 vm_stack(k, -n);
@@ -1144,6 +1293,7 @@ static void vm_undefined_at(NovaEvaluator* eval, const NovaChunk* c, int slot, i
 static NovaExecResult vm_run(NovaEvaluator* eval, NovaEnv* env, const NovaChunk* c);
 
 /* 바이트코드 함수를 바로 부른다 (call_value_checked → call_value_kw_impl 와 결과가 같은 짧은 길).
+   method = 2 면 fn 은 빌린 함수 표시다 (OP_LOAD_FN). 도는 동안 env 가 선언과 바깥 env 를 붙잡고 있다.
    method = 1 이면 fn 은 값이 아니라 표시다 (func_val 에 빌린 선언 · 클로저만 있고 args[0] 이 self).
    부르고 나면 인자와 fn 을 놓고 결과를 *out 에 넣는다 (out 은 fn 자리여도 된다).
    이 길로 못 가면 0 을 돌려주고 아무것도 안 바꾼다. 재귀마다 쌓이는 프레임이라 지역 변수를 적게 둔다 */
@@ -1169,7 +1319,7 @@ static NOVA_NOINLINE int vm_fast_call(NovaEvaluator* eval, NovaValue* fn, int me
     NovaEnv* env = call_env_acquire(eval, fn->as.func_val.closure ? fn->as.func_val.closure : eval->globals);
     if (!env) return 0;
     /* 메서드 안에서 self 를 바꿔도 객체 (→ 클래스 → 선언) 가 살아 있게 붙잡는다 */
-    NovaValue keep_self = method ? nova_clone_value(args[0]) : nova_val_none();
+    NovaValue keep_self = method == 1 ? nova_clone_value(args[0]) : nova_val_none();
     if (!nova_env_push_frame(env, decl, fc->slot_names, fc->slot_lens, args, argc, fc->slot_count - fc->base)) {
         nova_free_value(&keep_self);
         call_env_finish(eval, env);
@@ -1422,6 +1572,127 @@ static NOVA_NOINLINE int vm_do_compound(NovaEvaluator* eval, NovaEnv* env, const
 }
 
 /* 클래스(인자...) : full[0] 은 클래스 자리, full[1..argc] 는 인자. 결과는 객체 (오류면 None) */
+/* 내장 함수의 드문 길 (섞인 값 · 오류): 계산해 둔 인자로 원래 함수를 그대로 부른다 */
+static NOVA_NOINLINE NovaValue vm_builtin_slow(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* e,
+                                               NovaValue* args, int argc) {
+    NovaExpr nodes[4];
+    NovaExpr* ptrs[4];
+    memset(nodes, 0, sizeof(NovaExpr) * (size_t)argc);
+    for (int i = 0; i < argc; i++) {
+        nodes[i].kind = EXPR_RUNTIME_VALUE;
+        nodes[i].line = e->as.call.args[i] ? e->as.call.args[i]->line : e->line;
+        nodes[i].ref_count = 1;
+        nodes[i].as.runtime_value = &args[i];
+        ptrs[i] = &nodes[i];
+    }
+    NovaExpr call = *e;
+    call.as.call.args = ptrs;
+    call.as.call.arg_names = NULL;
+    call.as.call.arg_name_lengths = NULL;
+    call.as.call.arg_expansions = NULL;
+    return eval_call(eval, env, &call);
+}
+
+static NOVA_NOINLINE NovaValue vm_to_str(NovaEvaluator* eval, const NovaValue* v, int line) {
+    int n = 0;
+    char* s = value_to_cstr_alloc(*v, &n);
+    NovaValue r = nova_val_none();
+    if (!s) {
+        runtime_error(eval, line, "str() failed to convert value");
+        return r;
+    }
+    r.kind = VAL_STRING;
+    r.as.string_val.chars = s;
+    r.as.string_val.length = n;
+    return r;
+}
+
+/* args[0..argc) 를 읽어 계산하고 놓은 뒤 결과를 args[0] 에 둔다 */
+static inline void vm_do_builtin(NovaEvaluator* eval, NovaEnv* env, int id, const NovaExpr* e,
+                                 NovaValue* args, int argc) {
+    NovaValue r = nova_val_none();
+    int ok = 0;
+    if (args[0].kind == VAL_NUMBER) {
+        double x = args[0].as.number_val;
+        switch (id) {
+            case VM_B_ABS: r = nova_val_number(fabs(x)); ok = 1; break;
+            case VM_B_FLOOR: r = nova_val_number(floor(x)); ok = 1; break;
+            case VM_B_CEIL: r = nova_val_number(ceil(x)); ok = 1; break;
+            case VM_B_ROUND:
+                if (argc == 1 || args[1].kind == VAL_NUMBER) {
+                    r = nova_val_number(round_digits(x, argc == 2 ? args[1].as.number_val : 0));
+                    ok = 1;
+                }
+                break;
+            case VM_B_MIN: case VM_B_MAX: {
+                int at = argc >= 2 ? number_extreme(args, argc, id == VM_B_MAX) : -1;
+                if (at >= 0) {
+                    r = args[at];
+                    ok = 1;
+                }
+                break;
+            }
+            default: break;
+        }
+    } else if (args[0].kind == VAL_LIST && argc == 1 && args[0].as.list_val && args[0].as.list_val->ref_count > 0) {
+        const NovaList* l = args[0].as.list_val;
+        if (id == VM_B_LEN) {
+            r = nova_val_number((double)l->count);
+            ok = 1;
+        } else if (id == VM_B_MIN || id == VM_B_MAX) {
+            int at = number_extreme(l->items, l->count, id == VM_B_MAX);
+            if (at >= 0) {
+                r = l->items[at];
+                ok = 1;
+            }
+        }
+    }
+    if (!ok) r = id == VM_B_STR ? vm_to_str(eval, &args[0], e->line) : vm_builtin_slow(eval, env, e, args, argc);
+    for (int i = 0; i < argc; i++) nova_free_value(&args[i]);
+    args[0] = r;
+}
+
+/* push 대상 (변수 · 변수.속성) 이 지금 담고 있는 리스트의 칸. 리스트가 아니거나 찾을 수 없으면 NULL */
+static inline NovaValue* vm_push_slot(NovaEvaluator* eval, NovaEnv* env, int slot, const NovaExpr* t) {
+    NovaExpr* var = t->kind == EXPR_GET_PROP ? t->as.prop.target : (NovaExpr*)t;
+    NovaValue* v = slot >= 0 && env->name_lens[slot] >= 0 ? &env->values[slot]
+                                                          : (NovaValue*)env_lookup_var_cached(eval, env, var);
+    if (v && t->kind == EXPR_GET_PROP) {
+        if (v->kind != VAL_INSTANCE || !v->as.instance_val) return NULL;
+        NovaInstance* inst = v->as.instance_val;
+        int at = instance_find_prop_hinted(inst, t->as.prop.name_start, t->as.prop.name_length,
+                                           &((NovaExpr*)t)->as.prop.prop_hint);
+        v = at >= 0 ? &inst->prop_values[at] : NULL;
+    }
+    return v && v->kind == VAL_LIST && v->as.list_val && v->as.list_val->ref_count > 0 ? v : NULL;
+}
+
+/* at[0] = 처음에 본 리스트 (붙잡은 것), at[1] = 값 */
+static NOVA_NOINLINE void vm_do_push(NovaEvaluator* eval, NovaEnv* env, int slot, const NovaExpr* t,
+                                     NovaValue* at, int line) {
+    /* 이름으로 찾은 변수 자체는 (global · nonlocal 규칙) 원래 길로 */
+    NovaValue* v = (slot >= 0 && env->name_lens[slot] >= 0) || t->kind == EXPR_GET_PROP
+                       ? vm_push_slot(eval, env, slot, t) : NULL;
+    if (v && v->as.list_val == at[0].as.list_val) {
+        nova_free_value(&at[0]);
+        if (!container_detach(v)) {
+            runtime_error(eval, line, "Out of memory detaching shared value");
+        } else {
+            NovaList* l = v->as.list_val;
+            if (l->count < l->capacity) {
+                l->items[l->count++] = at[1]; /* 값은 우리 것이니 그대로 넘긴다 */
+                at[1] = nova_val_none();
+            } else if (!nova_list_append(l, at[1])) {
+                runtime_error(eval, line, "Out of memory pushing to list");
+            }
+        }
+    } else if (cow_prepare_target(eval, env, t, &at[0], line)) {
+        if (!nova_list_append(at[0].as.list_val, at[1])) runtime_error(eval, line, "Out of memory pushing to list");
+    }
+    nova_free_value(&at[1]);
+    nova_free_value(&at[0]);
+}
+
 static NOVA_NOINLINE NovaValue vm_do_construct(NovaEvaluator* eval, NovaValue callee, int argc,
                                                NovaValue* full, int line) {
     NovaValue r;
@@ -1446,6 +1717,9 @@ static NOVA_NOINLINE NovaValue vm_do_construct(NovaEvaluator* eval, NovaValue ca
             init_ret = call_value_checked(eval, fn_val, argc + 1, full, full, NULL, NULL, line);
         }
         nova_free_value(&init_ret);
+        if (cls->prop_guess != inst.as.instance_val->prop_count && inst.as.instance_val->prop_count <= 64) {
+            cls->prop_guess = inst.as.instance_val->prop_count;
+        }
         nova_free_value(&full[0]);
         full[0] = callee; /* 아래에서 같이 놓는다 */
         if (eval->had_error) {
@@ -1778,7 +2052,7 @@ static NovaExecResult vm_run(NovaEvaluator* eval, NovaEnv* env, const NovaChunk*
     for (int i = 0; i < c->iters; i++) iters[i].value = nova_val_none();
 
 #ifdef VM_THREADED
-    static void* const vm_labels[] = {&&L_OP_STEP, &&L_OP_NUM, &&L_OP_STR, &&L_OP_TRUE, &&L_OP_FALSE, &&L_OP_NONE, &&L_OP_LOAD_LOCAL, &&L_OP_LOAD_NAME, &&L_OP_STORE_LOCAL, &&L_OP_COMPOUND, &&L_OP_POP, &&L_OP_UNARY, &&L_OP_JUMP, &&L_OP_JUMP_IF_FALSE, &&L_OP_AND, &&L_OP_OR, &&L_OP_RETURN, &&L_OP_RETURN_NONE, &&L_OP_EVAL, &&L_OP_EXEC, &&L_OP_CALL, &&L_OP_INDEX, &&L_OP_LIST, &&L_OP_RANGE_PREP, &&L_OP_RANGE_NEXT, &&L_OP_ITER_PREP, &&L_OP_ITER_NEXT, &&L_OP_ITER_END, &&L_OP_BINF, &&L_OP_CMPJ, &&L_OP_BINF_LL, &&L_OP_BINF_LK, &&L_OP_BINF_SK, &&L_OP_BINF_SS, &&L_OP_CMPJ_LL, &&L_OP_CMPJ_LK, &&L_OP_CMPJT_LL, &&L_OP_CMPJT_LK, &&L_OP_STEP2, &&L_OP_ASSIGN_NAME, &&L_OP_RANGE_NEXT_NAME, &&L_OP_ITER_NEXT_NAME, &&L_OP_HALT, &&L_OP_INDEX_SET, &&L_OP_PROP_SET, &&L_OP_GETPROP, &&L_OP_METHOD_CHECK, &&L_OP_CALL_METHOD, &&L_OP_INDEX_L, &&L_OP_INDEX_SET_L, &&L_OP_CHECK_LOCAL, &&L_BAD};
+    static void* const vm_labels[] = {&&L_OP_STEP, &&L_OP_NUM, &&L_OP_STR, &&L_OP_TRUE, &&L_OP_FALSE, &&L_OP_NONE, &&L_OP_LOAD_LOCAL, &&L_OP_LOAD_NAME, &&L_OP_STORE_LOCAL, &&L_OP_COMPOUND, &&L_OP_POP, &&L_OP_UNARY, &&L_OP_JUMP, &&L_OP_JUMP_IF_FALSE, &&L_OP_AND, &&L_OP_OR, &&L_OP_RETURN, &&L_OP_RETURN_NONE, &&L_OP_EVAL, &&L_OP_EXEC, &&L_OP_CALL, &&L_OP_INDEX, &&L_OP_LIST, &&L_OP_RANGE_PREP, &&L_OP_RANGE_NEXT, &&L_OP_ITER_PREP, &&L_OP_ITER_NEXT, &&L_OP_ITER_END, &&L_OP_BINF, &&L_OP_CMPJ, &&L_OP_BINF_LL, &&L_OP_BINF_LK, &&L_OP_BINF_SK, &&L_OP_BINF_SS, &&L_OP_CMPJ_LL, &&L_OP_CMPJ_LK, &&L_OP_CMPJT_LL, &&L_OP_CMPJT_LK, &&L_OP_STEP2, &&L_OP_ASSIGN_NAME, &&L_OP_RANGE_NEXT_NAME, &&L_OP_ITER_NEXT_NAME, &&L_OP_HALT, &&L_OP_INDEX_SET, &&L_OP_PROP_SET, &&L_OP_GETPROP, &&L_OP_METHOD_CHECK, &&L_OP_CALL_METHOD, &&L_OP_INDEX_L, &&L_OP_INDEX_SET_L, &&L_OP_CHECK_LOCAL, &&L_OP_BUILTIN, &&L_OP_LEN_VAR, &&L_OP_PUSH_CHECK, &&L_OP_PUSH, &&L_OP_LOAD_FN, &&L_OP_CALL_FN, &&L_BAD};
 #endif
     int sp = 0;
     int pc = 0;
@@ -1976,6 +2250,35 @@ static NovaExecResult vm_run(NovaEvaluator* eval, NovaEnv* env, const NovaChunk*
             VM_CASE(OP_PROP_SET): {
                 NovaValue rhs = stack[--sp];
                 NovaValue target = stack[--sp];
+                const NovaStmt* ps = (const NovaStmt*)c->ptrs[code[pc + 1]];
+                if (target.kind == VAL_INSTANCE && target.as.instance_val && ps->as.prop_assign.op == TOK_ASSIGN &&
+                    target.as.instance_val->ref_count > 1) {
+                    /* 가장 흔한 self.x = 값 */
+                    NovaInstance* inst = target.as.instance_val;
+                    const char* pn = ps->as.prop_assign.name_start;
+                    int pl = ps->as.prop_assign.name_length, at = inst->prop_count;
+                    int* hint = &((NovaStmt*)ps)->as.prop_assign.prop_hint;
+                    if (NOVA_HINT_LOAD(hint) == at + 1 && inst->in_shape && at < inst->prop_capacity &&
+                        at < inst->klass->shape_count && prop_name_eq(inst->klass->shape[at], pn, pl)) {
+                        /* init 에서 늘 같은 순서로 만드는 속성: 이름이 겹칠 수 없으니 찾지 않고 바로 붙인다 */
+                        inst->prop_names[at] = inst->klass->shape[at];
+                        inst->prop_values[at] = rhs;
+                        inst->prop_count = at + 1;
+                        nova_free_value(&target);
+                        pc += 2;
+                        VM_NEXT;
+                    }
+                    int idx = instance_find_prop_hinted(inst, pn, pl, hint);
+                    if (idx < 0) NOVA_HINT_STORE(hint, at + 1);
+                    if (idx >= 0) {
+                        NovaValue old = inst->prop_values[idx];
+                        inst->prop_values[idx] = rhs;
+                        if (old.kind != VAL_NUMBER) nova_free_value(&old);
+                        nova_free_value(&target);
+                        pc += 2;
+                        VM_NEXT;
+                    }
+                }
                 prop_assign_computed(eval, (const NovaStmt*)c->ptrs[code[pc + 1]], target, rhs);
                 pc += 2;
                 if (eval->had_error) goto fail;
@@ -2165,6 +2468,80 @@ static NovaExecResult vm_run(NovaEvaluator* eval, NovaEnv* env, const NovaChunk*
             VM_CASE(OP_RETURN_NONE):
                 result = exec_return(nova_val_none());
                 goto done;
+            VM_CASE(OP_LOAD_FN): {
+                NovaExpr* var = (NovaExpr*)c->ptrs[code[pc + 1]];
+                const NovaValue* v = env_lookup_var_cached(eval, env, var);
+                if (!v) {
+                    vm_undefined(eval, var);
+                    goto fail;
+                }
+                if (v->kind == VAL_FUNC) {
+                    stack[sp] = *v;
+                    stack[sp++].kind = VM_KIND_BORROWED_FN;
+                } else {
+                    stack[sp++] = nova_clone_value(*v);
+                }
+                pc += 2;
+                VM_NEXT;
+            }
+            VM_CASE(OP_CALL_FN): {
+                int argc = code[pc + 1];
+                NovaValue* base = &stack[sp - argc - 1];
+                int done = 0;
+                if (base[0].kind == VM_KIND_BORROWED_FN) {
+                    done = vm_fast_call(eval, base, 2, base + 1, argc, code[pc + 2], base);
+                    if (!done) { /* 일반 길로 가기 전에 진짜 값으로 */
+                        base[0].kind = VAL_FUNC;
+                        base[0] = nova_clone_value(base[0]);
+                    }
+                }
+                if (!done) vm_do_call(eval, base, argc, code[pc + 2]);
+                sp -= argc;
+                pc += 3;
+                if (eval->had_error) goto fail;
+                VM_NEXT;
+            }
+            VM_CASE(OP_BUILTIN): {
+                int argc = code[pc + 2];
+                sp -= argc;
+                vm_do_builtin(eval, env, code[pc + 1], (const NovaExpr*)c->ptrs[code[pc + 3]], &stack[sp], argc);
+                sp++;
+                pc += 4;
+                if (eval->had_error) goto fail;
+                VM_NEXT;
+            }
+            VM_CASE(OP_LEN_VAR): {
+                int slot = code[pc + 1];
+                const NovaExpr* call = (const NovaExpr*)c->ptrs[code[pc + 2]];
+                const NovaValue* v = slot >= 0 && env->name_lens[slot] >= 0
+                                         ? &env->values[slot] : env_lookup_var_cached(eval, env, call->as.call.args[0]);
+                if (v && v->kind == VAL_LIST && v->as.list_val && v->as.list_val->ref_count > 0) {
+                    stack[sp++] = nova_val_number((double)v->as.list_val->count);
+                } else {
+                    stack[sp++] = eval_call(eval, env, call); /* 문자열 · dict · 오류 */
+                    if (eval->had_error) goto fail;
+                }
+                pc += 3;
+                VM_NEXT;
+            }
+            VM_CASE(OP_PUSH_CHECK): {
+                const NovaValue* v = vm_push_slot(eval, env, code[pc + 1], (const NovaExpr*)c->ptrs[code[pc + 2]]);
+                if (!v) {
+                    pc = code[pc + 3];
+                    VM_NEXT;
+                }
+                stack[sp++] = nova_clone_value(*v);
+                pc += 4;
+                VM_NEXT;
+            }
+            VM_CASE(OP_PUSH): {
+                sp -= 2;
+                vm_do_push(eval, env, code[pc + 1], (const NovaExpr*)c->ptrs[code[pc + 2]], &stack[sp], code[pc + 3]);
+                stack[sp++] = nova_val_none();
+                pc += 4;
+                if (eval->had_error) goto fail;
+                VM_NEXT;
+            }
             VM_CASE(OP_EVAL):
                 stack[sp++] = eval_expr(eval, env, (const NovaExpr*)c->ptrs[code[pc + 1]]);
                 pc += 2;

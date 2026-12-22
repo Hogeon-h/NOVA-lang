@@ -111,12 +111,8 @@ static NovaValue make_class_value(const NovaStmt* decl, NovaEnv* closure) {
 
 static NovaValue make_instance_value(NovaClass* cls) {
     if (cls && cls->closure) nova_heap_maybe_collect(cls->closure->heap);
-    NovaInstance* inst = (NovaInstance*)calloc(1, sizeof(NovaInstance));
+    NovaInstance* inst = nova_instance_new(cls);
     if (!inst) return nova_val_none();
-    inst->klass = cls;
-    if (cls) cls->ref_count++;
-    inst->ref_count = 1;
-    nova_gc_track_instance(inst);
 
     NovaValue v;
     memset(&v, 0, sizeof(v));
@@ -190,30 +186,11 @@ static int instance_set_prop_take_at(NovaEvaluator* eval, NovaInstance* inst, in
         inst->prop_values[idx] = cloned;
         return 1;
     }
-    if (inst->prop_count >= inst->prop_capacity) {
-        int next_cap = inst->prop_capacity > 0 ? inst->prop_capacity * 2 : 8;
-        char** next_names = (char**)realloc(inst->prop_names, sizeof(char*) * (size_t)next_cap);
-        NovaValue* next_vals = (NovaValue*)realloc(inst->prop_values, sizeof(NovaValue) * (size_t)next_cap);
-        if (!next_names || !next_vals) {
-            if (next_names) inst->prop_names = next_names;
-            if (next_vals) inst->prop_values = next_vals;
-            nova_free_value(&cloned);
-            runtime_error(eval, line, "Out of memory setting instance property");
-            return 0;
-        }
-        inst->prop_names = next_names;
-        inst->prop_values = next_vals;
-        inst->prop_capacity = next_cap;
-    }
-    char* copy = nova_dup_n(name, len);
-    if (!copy) {
+    if (!nova_instance_add_prop(inst, name, len, cloned)) {
         nova_free_value(&cloned);
-        runtime_error(eval, line, "Out of memory copying property name");
+        runtime_error(eval, line, "Out of memory setting instance property");
         return 0;
     }
-    inst->prop_names[inst->prop_count] = copy;
-    inst->prop_values[inst->prop_count] = cloned;
-    inst->prop_count++;
     return 1;
 }
 
@@ -227,7 +204,7 @@ static const NovaStmt* class_find_method_owner(const NovaClass* cls, const char*
             const NovaStmt* m = methods[i];
             if (m && m->kind == STMT_FUNC_DEF &&
                 m->as.func_def.name_length == len &&
-                strncmp(m->as.func_def.name_start, name, (size_t)len) == 0) {
+                nova_name_same(m->as.func_def.name_start, name, len)) {
                 if (owner) *owner = cls;
                 return m;
             }
@@ -1289,7 +1266,7 @@ static const NovaValue* env_lookup_var_cached(const NovaEvaluator* eval, const N
             d++;
         }
         if (d == depth && cur && slot < cur->count && cur->name_lens[slot] == nl &&
-            memcmp(cur->names[slot], nm, (size_t)nl) == 0) {
+            nova_name_same(cur->names[slot], nm, nl)) {
             return &cur->values[slot];
         }
     }
@@ -1350,8 +1327,8 @@ static const char* const k_call_chain_builtins[] = {
 static int is_call_chain_builtin(const char* nm, int nl) {
     for (size_t i = 0; i < sizeof(k_call_chain_builtins) / sizeof(k_call_chain_builtins[0]); i++) {
         const char* b = k_call_chain_builtins[i];
-        if (nl > 0 && b[0] != nm[0]) continue;
-        if ((int)strlen(b) == nl && strncmp(nm, b, (size_t)nl) == 0) return (int)i + 1;
+        if (nl <= 0 || b[0] != nm[0]) continue;
+        if (strlen(b) == (size_t)nl && memcmp(nm, b, (size_t)nl) == 0) return (int)i + 1;
     }
     return 0;
 }
@@ -3444,6 +3421,21 @@ static NOVA_NOINLINE NovaValue eval_extend_update(NovaEvaluator* eval, NovaEnv* 
     return nova_val_none();
 }
 
+static double round_digits(double x, double digits) {
+    if (digits < -15) digits = -15; /* round(1234, -2) = 1200 */
+    if (digits > 15) digits = 15;
+    digits = floor(digits);
+    if (digits < 0) {
+        double scale = pow(10.0, -digits);
+        return round(x / scale) * scale;
+    }
+    if (digits > 0) {
+        double scale = pow(10.0, digits);
+        return round(x * scale) / scale;
+    }
+    return round(x);
+}
+
 /* 전부 숫자 (NaN 없음) 면 가장 작은 · 큰 것의 자리 (같으면 먼저 나온 것), 아니면 -1 */
 static int number_extreme(const NovaValue* items, int n, int want_max) {
     int best = 0;
@@ -3863,9 +3855,6 @@ b_math:
                 return nova_val_none();
             }
             digits = d.as.number_val;
-            if (digits < -15) digits = -15; /* round(1234, -2) = 1200 */
-            if (digits > 15) digits = 15;
-            digits = floor(digits);
         }
         NovaValue res = nova_val_none();
         if (target.kind != VAL_NUMBER) {
@@ -3878,14 +3867,8 @@ b_math:
                 res = nova_val_number(floor(x));
             } else if (len == 4 && memcmp(name, "ceil", 4) == 0) {
                 res = nova_val_number(ceil(x));
-            } else if (digits < 0) {
-                double scale = pow(10.0, -digits);
-                res = nova_val_number(round(x / scale) * scale);
-            } else if (digits > 0) {
-                double scale = pow(10.0, digits);
-                res = nova_val_number(round(x * scale) / scale);
             } else {
-                res = nova_val_number(round(x));
+                res = nova_val_number(round_digits(x, digits));
             }
         }
         nova_free_value(&target);
