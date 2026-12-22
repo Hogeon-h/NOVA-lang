@@ -1199,7 +1199,7 @@ static NOVA_NOINLINE int vm_do_binf(NovaEvaluator* eval, NovaEnv* env, const Nov
                 return -1;
             }
         }
-        NovaValue res;
+        NovaValue res = nova_val_none();
         int done_fast = 0;
         if (ap->kind == VAL_NUMBER && bp->kind == VAL_NUMBER) {
             double x = ap->as.number_val, y = bp->as.number_val;
