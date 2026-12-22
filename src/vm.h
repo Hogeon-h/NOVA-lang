@@ -134,6 +134,7 @@ typedef struct {
     int skip_step;         /* 이번 문장은 원래 실행기가 이미 셌다 (반복문 하나만 컴파일할 때) */
     int break_lists[VM_MAX_LOOP_DEPTH];   /* 이 반복문의 break 점프 자리 목록 (code 안에 연결 리스트로) */
     int continue_target[VM_MAX_LOOP_DEPTH];
+    const NovaStmt* outer_body; /* global · nonlocal 이 있는 함수의 몸체 (없으면 NULL) */
 } VmCompiler;
 
 static int vm_grow(void** buf, int* cap, int need, size_t elem) {
@@ -196,6 +197,7 @@ static int vm_find_slot(const NovaChunk* c, const char* name, int len) {
 }
 
 static int vm_add_slot(VmCompiler* k, const char* name, int len) {
+    if (!k->ok) return -1;
     NovaChunk* c = k->c;
     int s = vm_find_slot(c, name, len);
     if (s >= 0) return s;
@@ -258,12 +260,10 @@ static int vm_is_lazy_range_for(const NovaStmt* s) {
            vm_plain_call(it);
 }
 
-/* 바이트코드로 못 만드는 함수: global 선언 (이름이 가리키는 곳이 바뀜) · const (대입 검사) */
+/* 바이트코드로 못 만드는 함수: const (대입 검사) */
 static int vm_scan_ok(const NovaStmt* s) {
     if (!s) return 1;
     switch (s->kind) {
-        case STMT_GLOBAL:
-            return 0;
         case STMT_ASSIGN:
             return !s->as.assign.is_const;
         case STMT_BLOCK:
@@ -290,12 +290,76 @@ static int vm_scan_ok(const NovaStmt* s) {
     }
 }
 
+/* global · nonlocal 로 선언한 이름은 칸을 안 주고 언제나 이름으로 읽고 쓴다 (선언 전 · 후 규칙이 원래 실행기와 같게) */
+static int vm_is_outer_name(const NovaStmt* s, const char* name, int len) {
+    if (!s) return 0;
+    switch (s->kind) {
+        case STMT_GLOBAL:
+            for (int i = 0; i < s->as.global_stmt.count; i++) {
+                if (s->as.global_stmt.name_lengths[i] == len &&
+                    memcmp(s->as.global_stmt.names[i], name, (size_t)len) == 0) return 1;
+            }
+            return 0;
+        case STMT_BLOCK:
+            for (int i = 0; i < s->as.block.count; i++)
+                if (vm_is_outer_name(s->as.block.items[i], name, len)) return 1;
+            return 0;
+        case STMT_IF:
+            return vm_is_outer_name(s->as.if_stmt.then_branch, name, len) ||
+                   vm_is_outer_name(s->as.if_stmt.else_branch, name, len);
+        case STMT_WHILE:
+            return vm_is_outer_name(s->as.while_stmt.body, name, len);
+        case STMT_FOR:
+            return vm_is_outer_name(s->as.for_stmt.body, name, len);
+        case STMT_FOR_RANGE:
+            return vm_is_outer_name(s->as.for_range.body, name, len);
+        case STMT_TRY_CATCH:
+            return vm_is_outer_name(s->as.try_catch.try_block, name, len) ||
+                   vm_is_outer_name(s->as.try_catch.catch_block, name, len) ||
+                   vm_is_outer_name(s->as.try_catch.finally_block, name, len);
+        case STMT_MATCH:
+            for (int i = 0; i < s->as.match_stmt.case_count; i++)
+                if (vm_is_outer_name(s->as.match_stmt.bodies[i], name, len)) return 1;
+            return 0;
+        default:
+            return 0; /* make · class 안은 그 함수의 일 */
+    }
+}
+
+static int vm_has_outer_decl(const NovaStmt* s) {
+    if (!s) return 0;
+    switch (s->kind) {
+        case STMT_GLOBAL: return 1;
+        case STMT_BLOCK:
+            for (int i = 0; i < s->as.block.count; i++)
+                if (vm_has_outer_decl(s->as.block.items[i])) return 1;
+            return 0;
+        case STMT_IF: return vm_has_outer_decl(s->as.if_stmt.then_branch) || vm_has_outer_decl(s->as.if_stmt.else_branch);
+        case STMT_WHILE: return vm_has_outer_decl(s->as.while_stmt.body);
+        case STMT_FOR: return vm_has_outer_decl(s->as.for_stmt.body);
+        case STMT_FOR_RANGE: return vm_has_outer_decl(s->as.for_range.body);
+        case STMT_TRY_CATCH:
+            return vm_has_outer_decl(s->as.try_catch.try_block) || vm_has_outer_decl(s->as.try_catch.catch_block) ||
+                   vm_has_outer_decl(s->as.try_catch.finally_block);
+        case STMT_MATCH:
+            for (int i = 0; i < s->as.match_stmt.case_count; i++)
+                if (vm_has_outer_decl(s->as.match_stmt.bodies[i])) return 1;
+            return 0;
+        default: return 0;
+    }
+}
+
+static void vm_add_local(VmCompiler* k, const char* name, int len) {
+    if (k->outer_body && vm_is_outer_name(k->outer_body, name, len)) return;
+    vm_add_slot(k, name, len);
+}
+
 /* 바이트코드가 직접 대입하는 이름에 칸을 미리 준다 (원래 실행기로 도는 문장 속 대입은 이름으로 찾아 쓰니 상관없음) */
 static void vm_collect_slots(VmCompiler* k, const NovaStmt* s) {
     if (!s || !k->ok) return;
     switch (s->kind) {
         case STMT_ASSIGN:
-            vm_add_slot(k, s->as.assign.name_start, s->as.assign.name_length);
+            vm_add_local(k, s->as.assign.name_start, s->as.assign.name_length);
             break;
         case STMT_BLOCK:
             for (int i = 0; i < s->as.block.count; i++) vm_collect_slots(k, s->as.block.items[i]);
@@ -309,7 +373,7 @@ static void vm_collect_slots(VmCompiler* k, const NovaStmt* s) {
             break;
         case STMT_FOR:
             if (s->as.for_stmt.more_count == 0)
-                vm_add_slot(k, s->as.for_stmt.var_start, s->as.for_stmt.var_length);
+                vm_add_local(k, s->as.for_stmt.var_start, s->as.for_stmt.var_length);
             vm_collect_slots(k, s->as.for_stmt.body);
             break;
         default:
@@ -980,6 +1044,11 @@ static NovaChunk* vm_compile(const NovaStmt* decl) {
     c->fast_call = !decl->as.func_def.vararg_name && !decl->as.func_def.kwarg_name;
     for (int i = 0; c->fast_call && i < decl->as.func_def.param_count; i++) {
         if (decl->as.func_def.default_values && decl->as.func_def.default_values[i]) c->fast_call = 0;
+    }
+    if (vm_has_outer_decl(decl->as.func_def.body)) {
+        k.outer_body = decl->as.func_def.body;
+        for (int i = 0; k.ok && i < c->slot_count; i++) /* 매개변수를 다시 global 로 선언: 드물고 헷갈리니 원래 실행기로 */
+            if (vm_is_outer_name(k.outer_body, c->slot_names[i], c->slot_lens[i])) k.ok = 0;
     }
     vm_collect_slots(&k, decl->as.func_def.body);
     vm_stmt(&k, decl->as.func_def.body);

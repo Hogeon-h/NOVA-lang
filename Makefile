@@ -9,7 +9,7 @@ HOST_TEST_BIN := nova_host_test_asan
 THREAD_TEST_BIN := nova_thread_test_tsan
 BENCH_BIN := nova_bench
 
-.PHONY: all asan asan-novm vm-diff vm-fuzz depth-test test host-test thread-test regress spec-test benchmark clean
+.PHONY: all asan asan-novm vm-diff vm-fuzz gc-stress depth-test test host-test thread-test regress spec-test benchmark clean
 
 all: $(TARGET)
 
@@ -28,6 +28,11 @@ asan-novm: $(SRCS)
 vm-diff: asan asan-novm
 	python3 tests/vm_diff.py ./$(ASAN_BIN) ./$(ASAN_BIN)_novm
 
+# 순환 수거기 시험: 객체를 만들 때마다 수거하는 빌드로 무작위 프로그램 비교 (쓰는 것을 잘못 풀면 ASan 이 잡는다)
+gc-stress: asan-novm
+	$(CC) $(CFLAGS) -DNOVA_GC_STRESS -fsanitize=address,undefined -g $(SRCS) $(LDFLAGS) -o $(ASAN_BIN)_gc
+	python3 tests/vm_fuzz.py ./$(ASAN_BIN)_gc ./$(ASAN_BIN)_novm $(FUZZ_N) $(FUZZ_SEED)
+
 # 재귀 깊이 (최적화 빌드)
 depth-test: $(TARGET)
 	@test "$$(./$(TARGET) tests/deep_recursion.nova | tr '\n' '|')" = "950 0 950 0|Maximum recursion depth exceeded|" && echo "deep recursion ok"
@@ -38,7 +43,7 @@ FUZZ_SEED ?= 1
 vm-fuzz: asan asan-novm
 	python3 tests/vm_fuzz.py ./$(ASAN_BIN) ./$(ASAN_BIN)_novm $(FUZZ_N) $(FUZZ_SEED)
 
-test: asan host-test regress spec-test vm-diff vm-fuzz depth-test
+test: asan host-test regress spec-test vm-diff vm-fuzz gc-stress depth-test
 	@set -e
 	@TMP_DIR=$$(mktemp -d); \
 	trap 'rm -rf "$$TMP_DIR"' EXIT; \

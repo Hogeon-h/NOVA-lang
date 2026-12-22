@@ -100,6 +100,7 @@ static NovaValue make_class_value(const NovaStmt* decl, NovaEnv* closure) {
     cls->decl = decl;
     if (decl) NOVA_RC_INC(&((NovaStmt*)decl)->ref_count); /* 프로그램 AST 가 지워져도 클래스(메서드 정의)는 살아 있게 */
     cls->ref_count = 1;
+    nova_gc_track_class(cls);
 
     NovaValue v;
     memset(&v, 0, sizeof(v));
@@ -109,11 +110,13 @@ static NovaValue make_class_value(const NovaStmt* decl, NovaEnv* closure) {
 }
 
 static NovaValue make_instance_value(NovaClass* cls) {
+    if (cls && cls->closure) nova_heap_maybe_collect(cls->closure->heap);
     NovaInstance* inst = (NovaInstance*)calloc(1, sizeof(NovaInstance));
     if (!inst) return nova_val_none();
     inst->klass = cls;
     if (cls) cls->ref_count++;
     inst->ref_count = 1;
+    nova_gc_track_instance(inst);
 
     NovaValue v;
     memset(&v, 0, sizeof(v));
@@ -738,7 +741,8 @@ static NovaList* list_repeat_new(const NovaList* src, long count) {
     return out;
 }
 
-static int compare_sortable_values(NovaValue a, NovaValue b, int* out_cmp) {
+/* 200 겹보다 깊은 리스트는 비교할 수 없는 값으로 본다 (C 스택 보호) */
+static int compare_sortable_at(NovaValue a, NovaValue b, int* out_cmp, int depth) {
     if (a.kind != b.kind) {
         return 0;
     }
@@ -765,12 +769,12 @@ static int compare_sortable_values(NovaValue a, NovaValue b, int* out_cmp) {
         *out_cmp = c;
         return 1;
     }
-    if (a.kind == VAL_LIST && a.as.list_val && b.as.list_val) {
+    if (a.kind == VAL_LIST && a.as.list_val && b.as.list_val && depth < 200) {
         /* 리스트는 앞에서부터 (key=lambda c: [c.pos, c.name] 처럼 여러 기준) */
         int na = a.as.list_val->count, nb = b.as.list_val->count;
         for (int i = 0; i < na && i < nb; i++) {
             int c = 0;
-            if (!compare_sortable_values(a.as.list_val->items[i], b.as.list_val->items[i], &c)) return 0;
+            if (!compare_sortable_at(a.as.list_val->items[i], b.as.list_val->items[i], &c, depth + 1)) return 0;
             if (c != 0) {
                 *out_cmp = c;
                 return 1;
@@ -780,6 +784,10 @@ static int compare_sortable_values(NovaValue a, NovaValue b, int* out_cmp) {
         return 1;
     }
     return 0;
+}
+
+static int compare_sortable_values(NovaValue a, NovaValue b, int* out_cmp) {
+    return compare_sortable_at(a, b, out_cmp, 0);
 }
 
 /* 정렬 · min · max 공통: key 함수 결과로 비교한 순서 (안정 정렬). 실패하면 NULL + 오류 */
@@ -830,76 +838,6 @@ static int* keyed_order(NovaEvaluator* eval, const NovaValue* items, int n, Nova
         return NULL;
     }
     return idx;
-}
-
-static int list_sort_in_place(NovaList* list) {
-    if (!list || list->ref_count <= 0) return 0;
-    if (list->count <= 1) {
-        if (list->count == 1) {
-            if (list->items[0].kind != VAL_NUMBER && list->items[0].kind != VAL_STRING) {
-                return 0;
-            }
-            if (list->items[0].kind == VAL_NUMBER && isnan(list->items[0].as.number_val)) {
-                return 0;
-            }
-        }
-        return 1;
-    }
-
-    for (int i = 0; i < list->count; i++) {
-        if (list->items[i].kind != VAL_NUMBER && list->items[i].kind != VAL_STRING) {
-            return 0;
-        }
-        if (list->items[i].kind != list->items[0].kind) {
-            return 0;
-        }
-        if (list->items[i].kind == VAL_NUMBER && isnan(list->items[i].as.number_val)) {
-            return 0;
-        }
-    }
-
-    for (int i = 1; i < list->count; i++) {
-        NovaValue key = list->items[i];
-        int j = i - 1;
-        while (j >= 0) {
-            int cmp = 0;
-            if (!compare_sortable_values(list->items[j], key, &cmp)) {
-                list->items[j + 1] = key;
-                return 0;
-            }
-            if (cmp <= 0) {
-                break;
-            }
-            list->items[j + 1] = list->items[j];
-            j--;
-        }
-        list->items[j + 1] = key;
-    }
-
-    return 1;
-}
-
-static NovaList* list_sorted_new(const NovaList* src, int* out_ok) {
-    if (out_ok) *out_ok = 0;
-    if (!src || src->ref_count <= 0) return NULL;
-
-    NovaList* copy = nova_list_new(src->count > 0 ? src->count : 0);
-    if (!copy) return NULL;
-
-    for (int i = 0; i < src->count; i++) {
-        if (!nova_list_append(copy, src->items[i])) {
-            nova_list_release(copy);
-            return NULL;
-        }
-    }
-
-    if (!list_sort_in_place(copy)) {
-        nova_list_release(copy);
-        return NULL;
-    }
-
-    if (out_ok) *out_ok = 1;
-    return copy;
 }
 
 static int resolve_index(long n, double raw_idx, long* out_idx) {
@@ -1399,6 +1337,7 @@ static int expr_is_pure_leaf(const NovaExpr* e) {
 
 /* eval_call 이 이름으로 바로 처리하는 내장 함수들 (아래 if 사슬과 같은 목록이어야 한다).
    여기 없는 이름은 if 사슬을 건너뛰고 바로 일반 호출로 간다 */
+#define NOVA_BUILTIN_HINT_BASE 10
 static const char* const k_call_chain_builtins[] = {
     "print", "type", "str", "num", "reverse", "unique", "sorted", "sort", "min", "max",
     "abs", "floor", "round", "ceil", "count", "find", "repeat", "sum", "len", "push",
@@ -1407,10 +1346,12 @@ static const char* const k_call_chain_builtins[] = {
     "__extend", "__update"
 };
 
+/* 이름이 목록에 있으면 번호 (1 부터), 없으면 0. 번호는 eval_call_builtin 의 switch 가 쓴다 */
 static int is_call_chain_builtin(const char* nm, int nl) {
     for (size_t i = 0; i < sizeof(k_call_chain_builtins) / sizeof(k_call_chain_builtins[0]); i++) {
         const char* b = k_call_chain_builtins[i];
-        if ((int)strlen(b) == nl && strncmp(nm, b, (size_t)nl) == 0) return 1;
+        if (nl > 0 && b[0] != nm[0]) continue;
+        if ((int)strlen(b) == nl && strncmp(nm, b, (size_t)nl) == 0) return (int)i + 1;
     }
     return 0;
 }
@@ -1441,7 +1382,11 @@ static void runtime_errorf(NovaEvaluator* eval, int line, const char* fmt, ...) 
     runtime_error(eval, line, msg);
 }
 
-static int values_equal(NovaValue a, NovaValue b) {
+static int values_equal_deep(NovaValue a, NovaValue b);
+
+/* 아주 깊은 리스트 · dict 는 재귀 대신 values_equal_deep 의 반복문으로 비교한다 (C 스택이 안 넘치게) */
+#define NOVA_COMPARE_DEPTH_MAX 100
+static int values_equal_at(NovaValue a, NovaValue b, int depth) {
     if (a.kind != b.kind) {
         if ((a.kind == VAL_NUMBER && b.kind == VAL_BOOL) ||
             (a.kind == VAL_BOOL && b.kind == VAL_NUMBER)) {
@@ -1467,8 +1412,9 @@ static int values_equal(NovaValue a, NovaValue b) {
             if (a.as.list_val == b.as.list_val) return 1;
             if (!a.as.list_val || !b.as.list_val) return 0;
             if (a.as.list_val->count != b.as.list_val->count) return 0;
+            if (depth >= NOVA_COMPARE_DEPTH_MAX) return values_equal_deep(a, b);
             for (int i = 0; i < a.as.list_val->count; i++) {
-                if (!values_equal(a.as.list_val->items[i], b.as.list_val->items[i])) {
+                if (!values_equal_at(a.as.list_val->items[i], b.as.list_val->items[i], depth + 1)) {
                     return 0;
                 }
             }
@@ -1478,9 +1424,10 @@ static int values_equal(NovaValue a, NovaValue b) {
             if (a.as.dict_val == b.as.dict_val) return 1;
             if (!a.as.dict_val || !b.as.dict_val) return 0;
             if (a.as.dict_val->count != b.as.dict_val->count) return 0;
+            if (depth >= NOVA_COMPARE_DEPTH_MAX) return values_equal_deep(a, b);
             for (int i = 0; i < a.as.dict_val->count; i++) {
                 NovaValue* bv = nova_dict_get(b.as.dict_val, a.as.dict_val->keys[i]);
-                if (!bv || !values_equal(a.as.dict_val->values[i], *bv)) return 0;
+                if (!bv || !values_equal_at(a.as.dict_val->values[i], *bv, depth + 1)) return 0;
             }
             return 1;
         }
@@ -1496,6 +1443,61 @@ static int values_equal(NovaValue a, NovaValue b) {
             return a.as.bound_method_val == b.as.bound_method_val;
     }
     return 0;
+}
+
+static int values_equal(NovaValue a, NovaValue b) {
+    return values_equal_at(a, b, 0);
+}
+
+static int values_equal_deep(NovaValue a, NovaValue b) {
+    typedef struct { NovaValue a, b; } Pair;
+    size_t cap = 64, n = 0;
+    Pair* todo = (Pair*)malloc(cap * sizeof(Pair));
+    if (!todo) return 0;
+    todo[n].a = a;
+    todo[n++].b = b;
+    int same = 1;
+    while (same && n > 0) {
+        Pair p = todo[--n];
+        int is_list = p.a.kind == VAL_LIST && p.b.kind == VAL_LIST && p.a.as.list_val && p.b.as.list_val;
+        int is_dict = p.a.kind == VAL_DICT && p.b.kind == VAL_DICT && p.a.as.dict_val && p.b.as.dict_val;
+        if (!is_list && !is_dict) {
+            same = values_equal(p.a, p.b);
+            continue;
+        }
+        if (is_list ? p.a.as.list_val == p.b.as.list_val : p.a.as.dict_val == p.b.as.dict_val) continue;
+        int ca = is_list ? p.a.as.list_val->count : p.a.as.dict_val->count;
+        int cb = is_list ? p.b.as.list_val->count : p.b.as.dict_val->count;
+        if (ca != cb) {
+            same = 0;
+            break;
+        }
+        if (n + (size_t)ca > cap) {
+            while (cap < n + (size_t)ca) cap *= 2;
+            Pair* next = (Pair*)realloc(todo, cap * sizeof(Pair));
+            if (!next) {
+                same = 0;
+                break;
+            }
+            todo = next;
+        }
+        for (int i = 0; i < ca; i++) {
+            if (is_list) {
+                todo[n].a = p.a.as.list_val->items[i];
+                todo[n++].b = p.b.as.list_val->items[i];
+            } else {
+                const NovaValue* bv = nova_dict_get(p.b.as.dict_val, p.a.as.dict_val->keys[i]);
+                if (!bv) {
+                    same = 0;
+                    break;
+                }
+                todo[n].a = p.a.as.dict_val->values[i];
+                todo[n++].b = *bv;
+            }
+        }
+    }
+    free(todo);
+    return same;
 }
 
 static int list_contains_value(const NovaList* list, NovaValue needle) {
@@ -2480,6 +2482,7 @@ static NovaEnv* call_env_acquire(NovaEvaluator* eval, NovaEnv* parent) {
         nova_env_reuse(env, parent);
         return env;
     }
+    if (parent) nova_heap_maybe_collect(parent->heap); /* env 가 자꾸 새로 필요하면 클로저가 쌓이는 중 */
     return nova_env_new(parent);
 }
 
@@ -3088,7 +3091,12 @@ static NOVA_NOINLINE int try_builtin_method(NovaEvaluator* eval, NovaEnv* env, c
         return 1;
     }
 
-    const char* bname = builtin_method_name(kind, callee->as.prop.name_start, callee->as.prop.name_length);
+    /* 같은 자리의 메서드는 거의 늘 같은 종류의 값에 부른다: 이름 찾기를 한 번만 */
+    int* hint = &((NovaExpr*)callee)->as.prop.method_hint;
+    int known = NOVA_HINT_LOAD(hint);
+    int chain_id = known > 0 && known / 64 == (int)kind ? known % 64 : 0;
+    const char* bname = chain_id ? k_call_chain_builtins[chain_id - 1]
+                                 : builtin_method_name(kind, callee->as.prop.name_start, callee->as.prop.name_length);
     if (!bname) {
         char msg[160];
         snprintf(msg, sizeof msg, "%s has no method '%.*s'", type_name_of_value((NovaValue){.kind = kind}),
@@ -3098,10 +3106,19 @@ static NOVA_NOINLINE int try_builtin_method(NovaEvaluator* eval, NovaEnv* env, c
         *out = nova_val_none();
         return 1;
     }
+    if (!chain_id) {
+        chain_id = is_call_chain_builtin(bname, (int)strlen(bname));
+        if (chain_id) NOVA_HINT_STORE(hint, (int)kind * 64 + chain_id);
+    }
     int n = expr->as.call.arg_count + 1;
-    NovaExpr** args = (NovaExpr**)calloc((size_t)n, sizeof(NovaExpr*));
-    const char** names = (const char**)calloc((size_t)n, sizeof(char*));
-    int* name_lens = (int*)calloc((size_t)n, sizeof(int));
+    /* 인자가 적으면 (거의 항상) 스택 배열 */
+    NovaExpr* args_buf[4] = {0};
+    const char* names_buf[4] = {0};
+    int lens_buf[4] = {0};
+    int on_heap = n > 4;
+    NovaExpr** args = on_heap ? (NovaExpr**)calloc((size_t)n, sizeof(NovaExpr*)) : args_buf;
+    const char** names = on_heap ? (const char**)calloc((size_t)n, sizeof(char*)) : names_buf;
+    int* name_lens = on_heap ? (int*)calloc((size_t)n, sizeof(int)) : lens_buf;
     if (!args || !names || !name_lens) {
         free(args);
         free((void*)names);
@@ -3131,6 +3148,7 @@ static NOVA_NOINLINE int try_builtin_method(NovaEvaluator* eval, NovaEnv* env, c
     fn.ref_count = 1;
     fn.as.ident.start = bname;
     fn.as.ident.length = (int)strlen(bname);
+    fn.as.ident.builtin_hint = chain_id ? chain_id + NOVA_BUILTIN_HINT_BASE : 2;
     NovaExpr call = *expr;
     call.as.call.callee = &fn;
     call.as.call.args = args;
@@ -3139,9 +3157,11 @@ static NOVA_NOINLINE int try_builtin_method(NovaEvaluator* eval, NovaEnv* env, c
     call.as.call.arg_expansions = NULL;
     call.as.call.arg_count = n;
     *out = eval_call(eval, use_env, &call);
-    free(args);
-    free((void*)names);
-    free(name_lens);
+    if (on_heap) {
+        free(args);
+        free((void*)names);
+        free(name_lens);
+    }
     if (use_env != env) nova_env_release(use_env);
     return 1;
 }
@@ -3424,6 +3444,17 @@ static NOVA_NOINLINE NovaValue eval_extend_update(NovaEvaluator* eval, NovaEnv* 
     return nova_val_none();
 }
 
+/* 전부 숫자 (NaN 없음) 면 가장 작은 · 큰 것의 자리 (같으면 먼저 나온 것), 아니면 -1 */
+static int number_extreme(const NovaValue* items, int n, int want_max) {
+    int best = 0;
+    for (int i = 0; i < n; i++) {
+        if (items[i].kind != VAL_NUMBER || isnan(items[i].as.number_val)) return -1;
+        if (want_max ? items[i].as.number_val > items[best].as.number_val
+                     : items[i].as.number_val < items[best].as.number_val) best = i;
+    }
+    return n > 0 ? best : -1;
+}
+
 static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* expr, int* handled) {
     *handled = 1;
     if (expr->as.call.callee->kind == EXPR_VAR && expr->as.call.callee->as.ident.length == 8 &&
@@ -3433,6 +3464,53 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         if (memcmp(expr->as.call.callee->as.ident.start, "__update", 8) == 0) return eval_extend_update(eval, env, expr, 1);
     }
 
+    /* 이름을 차례로 비교하지 않고 바로 그 자리로 간다 (번호는 k_call_chain_builtins 의 순서 + 1) */
+    if (expr->as.call.callee->kind == EXPR_VAR) {
+        switch (NOVA_HINT_LOAD(&expr->as.call.callee->as.ident.builtin_hint) - NOVA_BUILTIN_HINT_BASE) {
+            case 1: goto b_print; /* print */
+            case 2: goto b_type; /* type */
+            case 3: goto b_str; /* str */
+            case 4: goto b_num; /* num */
+            case 5: goto b_reverse; /* reverse */
+            case 6: goto b_unique; /* unique */
+            case 7: goto b_ordering; /* sorted */
+            case 8: goto b_ordering; /* sort */
+            case 9: goto b_ordering; /* min */
+            case 10: goto b_ordering; /* max */
+            case 11: goto b_math; /* abs */
+            case 12: goto b_math; /* floor */
+            case 13: goto b_math; /* round */
+            case 14: goto b_math; /* ceil */
+            case 15: goto b_count; /* count */
+            case 16: goto b_find; /* find */
+            case 17: goto b_repeat; /* repeat */
+            case 18: goto b_sum; /* sum */
+            case 19: goto b_len; /* len */
+            case 20: goto b_push; /* push */
+            case 21: goto b_pop; /* pop */
+            case 22: goto b_clear; /* clear */
+            case 23: goto b_contains; /* contains */
+            case 24: goto b_insert; /* insert */
+            case 25: goto b_index; /* index */
+            case 26: goto b_remove; /* remove */
+            case 27: goto b_slice; /* slice */
+            case 28: goto b_case; /* upper */
+            case 29: goto b_case; /* lower */
+            case 30: goto b_trim; /* trim */
+            case 31: goto b_trim; /* strip */
+            case 32: goto b_pad; /* pad_left */
+            case 33: goto b_pad; /* pad_right */
+            case 34: goto b_split; /* split */
+            case 35: goto b_replace; /* replace */
+            case 36: goto b_join; /* join */
+            case 37: goto b_starts_with; /* starts_with */
+            case 38: goto b_ends_with; /* ends_with */
+            case 39: goto b_range; /* range */
+            case 40: goto b_xor; /* xor */
+            default: break;
+        }
+    }
+b_print:
     /* Built-in: print(...) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 5 &&
@@ -3486,6 +3564,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return nova_val_none();
     }
 
+b_type:
     /* Built-in: type(val) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 4 &&
@@ -3505,6 +3584,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_str:
     /* Built-in: str(val) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 3 &&
@@ -3531,6 +3611,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_num:
     /* Built-in: num(val) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 3 &&
@@ -3578,6 +3659,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_reverse:
     /* Built-in: reverse(list_or_str) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 7 &&
@@ -3611,6 +3693,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_unique:
     /* Built-in: unique(list) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 6 &&
@@ -3639,6 +3722,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_ordering:
     /* sorted · sort · min · max (key= · reverse=, min/max 는 여러 값도: max(a, b)) */
     if (expr->as.call.callee->kind == EXPR_VAR) {
         const char* nm = expr->as.call.callee->as.ident.start;
@@ -3705,7 +3789,10 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
                     if (n == 0 && which >= 3) {
                         runtime_error(eval, expr->line, which == 3 ? "min() of an empty list" : "max() of an empty list");
                     } else {
-                        int* order = keyed_order(eval, items, n, keyfn, which == 4 ? 1 : reverse, expr->line, names[which]);
+                        int at = which >= 3 && keyfn.kind == VAL_NONE ? number_extreme(items, n, which == 4) : -1;
+                        if (at >= 0) res = items[at]; /* 숫자뿐이면 정렬 준비 (메모리 할당) 없이 */
+                        int* order = at >= 0 ? NULL
+                                   : keyed_order(eval, items, n, keyfn, which == 4 ? 1 : reverse, expr->line, names[which]);
                         if (order) {
                             if (which >= 3) {
                                 /* max 는 거꾸로 정렬한 맨 앞 (안정 정렬이라 같은 값이면 먼저 나온 것) */
@@ -3742,65 +3829,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         }
     }
 
-    /* Built-in: sort(list) [CoW] */
-    if (expr->as.call.callee->kind == EXPR_VAR &&
-        expr->as.call.callee->as.ident.length == 4 &&
-        memcmp(expr->as.call.callee->as.ident.start, "sort", 4) == 0) {
-        if (expr->as.call.arg_count != 1) {
-            runtime_error(eval, expr->line, "sort() takes 1 argument");
-            return nova_val_none();
-        }
-        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
-        if (eval->had_error) {
-            nova_free_value(&target);
-            return nova_val_none();
-        }
-        if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
-            runtime_error(eval, expr->line, "sort() requires a list");
-        } else {
-            const NovaExpr* arg0 = expr->as.call.args[0];
-            if (!cow_prepare_target(eval, env, arg0, &target, expr->line)) {
-                    nova_free_value(&target);
-                    return nova_val_none();
-            }
-            if (!list_sort_in_place(target.as.list_val)) {
-                runtime_error(eval, expr->line, "sort() requires a homogeneous list of numbers or strings");
-            }
-        }
-        nova_free_value(&target);
-        return nova_val_none();
-    }
-
-    /* Built-in: sorted(list) */
-    if (expr->as.call.callee->kind == EXPR_VAR &&
-        expr->as.call.callee->as.ident.length == 6 &&
-        memcmp(expr->as.call.callee->as.ident.start, "sorted", 6) == 0) {
-        if (expr->as.call.arg_count != 1) {
-            runtime_error(eval, expr->line, "sorted() takes 1 argument");
-            return nova_val_none();
-        }
-        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
-        if (eval->had_error) {
-            nova_free_value(&target);
-            return nova_val_none();
-        }
-        NovaValue res = nova_val_none();
-        if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
-            runtime_error(eval, expr->line, "sorted() requires a list");
-        } else {
-            int ok = 0;
-            NovaList* sorted_list = list_sorted_new(target.as.list_val, &ok);
-            if (!ok || !sorted_list) {
-                if (sorted_list) nova_list_release(sorted_list);
-                runtime_error(eval, expr->line, "sorted() requires a homogeneous list of numbers or strings");
-            } else {
-                res = nova_val_list_take(sorted_list);
-            }
-        }
-        nova_free_value(&target);
-        return res;
-    }
-
+b_math:
     /* Built-in: abs(n) / floor(n) / ceil(n) / round(n) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         ((expr->as.call.callee->as.ident.length == 3 &&
@@ -3863,6 +3892,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_count:
     /* Built-in: count(list_or_str, needle[, start[, end]]) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 5 &&
@@ -3931,6 +3961,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_find:
     /* Built-in: find(list_or_str, needle[, start[, end]]) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 4 &&
@@ -4001,6 +4032,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_repeat:
     /* Built-in: repeat(str, count) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 6 &&
@@ -4041,6 +4073,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_sum:
     /* Built-in: sum(list) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 3 &&
@@ -4077,52 +4110,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
-    /* Built-in: min(list) / max(list) */
-    if (expr->as.call.callee->kind == EXPR_VAR &&
-        expr->as.call.callee->as.ident.length == 3 &&
-        (memcmp(expr->as.call.callee->as.ident.start, "min", 3) == 0 ||
-         memcmp(expr->as.call.callee->as.ident.start, "max", 3) == 0)) {
-        int is_min = (memcmp(expr->as.call.callee->as.ident.start, "min", 3) == 0);
-        if (expr->as.call.arg_count != 1) {
-            runtime_error(eval, expr->line, is_min ? "min() takes 1 argument" : "max() takes 1 argument");
-            return nova_val_none();
-        }
-        NovaValue target = eval_expr(eval, env, expr->as.call.args[0]);
-        if (eval->had_error) {
-            nova_free_value(&target);
-            return nova_val_none();
-        }
-        NovaValue res = nova_val_none();
-        if (target.kind != VAL_LIST || !target.as.list_val || target.as.list_val->ref_count <= 0) {
-            runtime_error(eval, expr->line, is_min ? "min() requires a list" : "max() requires a list");
-        } else if (target.as.list_val->count <= 0) {
-            runtime_error(eval, expr->line, is_min ? "min() of an empty list" : "max() of an empty list");
-        } else {
-            int ok = 1;
-            if (target.as.list_val->items[0].kind != VAL_NUMBER) {
-                ok = 0;
-            }
-            double best = ok ? target.as.list_val->items[0].as.number_val : 0.0;
-            for (int i = 1; ok && i < target.as.list_val->count; i++) {
-                if (target.as.list_val->items[i].kind != VAL_NUMBER) {
-                    ok = 0;
-                    break;
-                }
-                double cur = target.as.list_val->items[i].as.number_val;
-                if (is_min ? (cur < best) : (cur > best)) {
-                    best = cur;
-                }
-            }
-            if (!ok) {
-                runtime_error(eval, expr->line, is_min ? "min() requires a list of numbers" : "max() requires a list of numbers");
-            } else {
-                res = nova_val_number(best);
-            }
-        }
-        nova_free_value(&target);
-        return res;
-    }
-
+b_len:
     /* Built-in: len(target) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 3 &&
@@ -4151,6 +4139,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_push:
     /* Built-in: push(list, value) [CoW] */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 4 &&
@@ -4188,6 +4177,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return nova_val_none();
     }
 
+b_pop:
     /* Built-in: pop(list) [CoW] */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 3 &&
@@ -4254,6 +4244,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return popped;
     }
 
+b_clear:
     /* Built-in: clear(list) [CoW] */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 5 &&
@@ -4285,6 +4276,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return nova_val_none();
     }
 
+b_contains:
     /* Built-in: contains(list, value) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 8 &&
@@ -4317,6 +4309,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_insert:
     /* Built-in: insert(list, index, value) [CoW] */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 6 &&
@@ -4374,6 +4367,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return nova_val_none();
     }
 
+b_index:
     /* Built-in: index(list, value) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 5 &&
@@ -4406,6 +4400,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_remove:
     /* Built-in: remove(list, value) [CoW] */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 6 &&
@@ -4450,6 +4445,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_slice:
     /* Built-in: slice(list_or_str, start[, end]) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 5 &&
@@ -4526,6 +4522,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_case:
     /* Built-in: upper(str) / lower(str) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 5 &&
@@ -4553,6 +4550,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_trim:
     /* Built-in: trim(str[, chars]) / strip(str[, chars]) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         ((expr->as.call.callee->as.ident.length == 4 &&
@@ -4594,6 +4592,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_pad:
     /* Built-in: pad_left(str, width[, fill]) / pad_right(...) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         ((expr->as.call.callee->as.ident.length == 8 &&
@@ -4657,6 +4656,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_split:
     /* Built-in: split(str, sep) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 5 &&
@@ -4703,6 +4703,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_replace:
     /* Built-in: replace(str, old, new) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 7 &&
@@ -4749,6 +4750,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_join:
     /* Built-in: join(list, sep) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 4 &&
@@ -4786,6 +4788,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_starts_with:
     /* Built-in: starts_with(str, prefix) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 11 &&
@@ -4820,6 +4823,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_ends_with:
     /* Built-in: ends_with(str, suffix) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 9 &&
@@ -4854,6 +4858,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return res;
     }
 
+b_range:
     /* Built-in: range(stop) / range(start, stop) / range(start, stop, step) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 5 &&
@@ -4965,6 +4970,7 @@ static NOVA_NOINLINE NovaValue eval_call_builtin(NovaEvaluator* eval, NovaEnv* e
         return nova_val_list_take(list);
     }
 
+b_xor:
     /* Built-in: xor(a, b) */
     if (expr->as.call.callee->kind == EXPR_VAR &&
         expr->as.call.callee->as.ident.length == 3 &&
@@ -5024,7 +5030,8 @@ static NovaValue eval_call(NovaEvaluator* eval, NovaEnv* env, const NovaExpr* ex
         NovaExpr* cv = expr->as.call.callee;
         int bh = NOVA_HINT_LOAD(&cv->as.ident.builtin_hint);
         if (bh == 0) {
-            bh = is_call_chain_builtin(cv->as.ident.start, cv->as.ident.length) ? 1 : 2;
+            bh = is_call_chain_builtin(cv->as.ident.start, cv->as.ident.length);
+            bh = bh ? bh + NOVA_BUILTIN_HINT_BASE : 2;
             NOVA_HINT_STORE(&cv->as.ident.builtin_hint, bh);
         }
         if (bh == 2) goto generic_call;
@@ -5208,9 +5215,30 @@ static NOVA_NOINLINE NovaValue eval_slice_expr(NovaEvaluator* eval, NovaEnv* env
             if (is_str) {
                 NovaStrBuf sb;
                 nova_sb_init(&sb);
-                for (long i = lo; step > 0 ? i < hi : i > hi; i += step) {
-                    int at = nova_utf8_offset(chars, blen, (int)i);
-                    nova_sb_append(&sb, chars + at, nova_utf8_char_len(chars, blen, at));
+                if (step > 0 && lo < hi) {
+                    /* 앞에서부터 한 번만 훑는다 */
+                    int at = nova_utf8_offset(chars, blen, (int)lo);
+                    if (step == 1) {
+                        nova_sb_append(&sb, chars + at, nova_utf8_offset(chars + at, blen - at, (int)(hi - lo)));
+                    } else {
+                        for (long i = lo; i < hi; i += step) {
+                            nova_sb_append(&sb, chars + at, nova_utf8_char_len(chars, blen, at));
+                            at += nova_utf8_offset(chars + at, blen - at, (int)step);
+                        }
+                    }
+                } else if (step < 0 && lo > hi) {
+                    /* 뒤로 갈 때는 글자가 시작하는 자리를 적어 둔다 (전부 한 바이트면 번호가 곧 자리) */
+                    int* starts = n == blen ? NULL : (int*)malloc(sizeof(int) * (size_t)n);
+                    if (n != blen && !starts) sb.failed = 1;
+                    for (int i = 0, at = 0; starts && i < n; i++) {
+                        starts[i] = at;
+                        at += nova_utf8_char_len(chars, blen, at);
+                    }
+                    for (long i = lo; !sb.failed && i > hi; i += step) {
+                        int at = starts ? starts[i] : (int)i;
+                        nova_sb_append(&sb, chars + at, nova_utf8_char_len(chars, blen, at));
+                    }
+                    free(starts);
                 }
                 int outn = 0;
                 char* t = nova_sb_take(&sb, &outn);
@@ -5418,11 +5446,14 @@ static NovaValue index_get_value(NovaEvaluator* eval, const NovaValue* target, N
             long idx = 0;
             const char* chars = target->as.string_val.chars;
             int blen = target->as.string_val.length;
-            if (!resolve_index(nova_utf8_count(chars, blen), idx_val.as.number_val, &idx)) {
+            /* 앞에서부터 세는 번호는 글자 수를 미리 다 셀 필요가 없다 (글자 수 <= 바이트 수) */
+            int from_end = idx_val.as.number_val < 0;
+            int ok = resolve_index(from_end ? nova_utf8_count(chars, blen) : blen, idx_val.as.number_val, &idx);
+            int at = ok ? nova_utf8_offset(chars, blen, (int)idx) : 0;
+            if (!ok || at >= blen) {
                 runtime_error(eval, line, "String index out of range");
             } else {
                 /* 글자 단위 (한글 한 글자 = 3 바이트) */
-                int at = nova_utf8_offset(chars, blen, (int)idx);
                 result = nova_val_string_n(chars ? chars + at : "", nova_utf8_char_len(chars, blen, at));
             }
         }
@@ -6692,7 +6723,10 @@ static NOVA_NOINLINE NovaExecResult exec_stmt_slow(NovaEvaluator* eval, NovaEnv*
 void nova_evaluator_init(NovaEvaluator* eval) {
     if (!eval) return;
     eval->globals = nova_env_new(NULL);
-    if (eval->globals) eval->globals->is_evaluator_root = 1;
+    if (eval->globals) {
+        eval->globals->is_evaluator_root = 1;
+        nova_heap_attach_root(nova_heap_new(), eval->globals);
+    }
     eval->user_data = NULL;
     eval->had_error = 0;
     eval->caught_error = 0;
@@ -6726,9 +6760,11 @@ void nova_evaluator_free(NovaEvaluator* eval) {
                 nova_dict_release(vars);
             }
         }
+        NovaHeap* heap = eval->globals->heap;
         nova_env_clear_entries(eval->globals);
         nova_env_release(eval->globals);
         eval->globals = NULL;
+        nova_heap_free(heap); /* 스크립트가 남긴 순환까지 푼다 (스크립트를 다시 읽을 때마다 새지 않게) */
     }
     free(eval->last_error_msg);
     eval->last_error_msg = NULL;

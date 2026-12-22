@@ -55,6 +55,12 @@ void nova_host_func_free(NovaHostFunc* fn);
 /* 호스트 호출 한 번에 실행할 수 있는 문장 수 (0 = 무제한). 무한 루프 방지 */
 void nova_host_set_step_limit(NovaEvaluator* eval, long long max_steps);
 
+/* 아무도 못 닿는데 서로 가리켜서 남은 객체 · 클로저를 지금 푼다. 푼 수를 돌려준다.
+   자동으로도 되지만, 게임이 바쁘지 않은 때 (로딩 · 랩 사이) 에 부르면 프레임 중간에 안 걸린다 */
+int nova_host_collect_garbage(NovaEvaluator* eval);
+/* 살아 있는 객체가 이 수를 넘으면 자동으로 푼다 (기본 10000, 그 뒤로는 남은 수의 2 배마다). 0 = 자동은 끔 */
+void nova_host_set_gc_threshold(NovaEvaluator* eval, int objects);
+
 /* random() 시드. 같은 시드 → 같은 난수 (리플레이 · 멀티플레이). 기본은 고정값 */
 void nova_host_set_seed(NovaEvaluator* eval, unsigned long long seed);
 

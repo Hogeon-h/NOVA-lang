@@ -143,6 +143,9 @@ class Gen:
                 f"{p}{a} = {b} = {self.expr(scope)}", f"{p}if {self.expr(scope)}: {a} = {self.expr(scope)}",
                 f"{p}print({self.expr(scope)} is {self.expr(scope)}, {a} is not None, sep='|')",
                 f"{p}Box.total += 1", f"{p}{a}.total += {self.expr(scope)}", f"{p}print({a}.total)", f"{p}{a} ^= 2",
+                f"{p}global {self.r.choice(['g', 'h', a])}\n{p}{self.r.choice(['g', 'h', a])} = {self.expr(scope)}",
+                f"{p}for {self.r.choice(['g', a])} in range(2): print({a}[{self.r.randint(-3, 3)}:{self.r.randint(-3, 3)}:{self.r.choice([1, 2, -1])}])",
+                f"{p}{a}.me = [{a}, {b}]", f"{p}print(min({a}, {b}), max([{a}, 1]))",
                 f"{p}{a}.extend({self.expr(scope)})", f"{p}{a}.log += [{self.expr(scope)}]", f"{p}{a}.log.push({b})",
                 f"{p}match {a}:\n{p}    case 1 | 2: print('m')\n{p}    case _ if {self.expr(scope)}: print('g')"])]
         return [f"{p}throw {self.expr(scope)}"]

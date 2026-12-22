@@ -1398,6 +1398,7 @@ static NovaExpr* parse_comp_rest(NovaParser* parser, NovaExpr* key, NovaExpr* el
     NovaExpr* lc = new_expr(EXPR_LISTCOMP, line);
     if (!lc) {
         parser->had_error = 1;
+        free_expr(key);
         free_expr(elem);
         return NULL;
     }
@@ -2379,7 +2380,7 @@ static NovaStmt* parse_simple_or_assign(NovaParser* parser) {
         st->as.multi_assign.count = nt;
         st->as.multi_assign.value = value;
         for (int i = 0; i < nt; i++) {
-            if (st->as.multi_assign.names) {
+            if (st->as.multi_assign.names && st->as.multi_assign.lens) {
                 st->as.multi_assign.names[i] = targets[i]->as.ident.start;
                 st->as.multi_assign.lens[i] = targets[i]->as.ident.length;
                 targets[i]->as.ident.start = NULL;

@@ -238,18 +238,26 @@ t('enumerate_string', 'for i, c in enumerate("ab"):\n    print(i, c)', '0 a\n1 b
 t('plus_error_names_types', 'print("n: " + 5)', None, 'string and number (use str(value)')
 t('deep_recursion', 'make f(n):\n    if n == 0: return 0\n    return max([f(n - 1), 0])\nprint(f(60))', '0')
 
+# 안정성: 서로 가리키는 객체 · 아주 긴 연결 · 깊은 비교 (LSan 이 누수를, ASan 이 스택 넘침을 잡음)
+t("gc_object_cycle", 'class A: pass\nmake f():\n    a = A()\n    b = A()\n    a.o = b\n    b.o = [a, {"k": b}]\n    a.me = a\nf()\nx = A()\nx.me = x\nprint("ok")', "ok")
+t("gc_bound_method_cycle", 'class A:\n    make hit(self): return 1\na = A()\na.cb = a.hit\nprint(a.cb())\na = 0', "1")
+t("gc_keeps_reachable", 'class N:\n    make init(self, i):\n        self.i = i\n        self.link = None\nmake pair(i):\n    a = N(i)\n    b = N(-i)\n    a.link = b\n    b.link = a\n    return a\nkeep = []\nfor i in range(30000):\n    p = pair(i)\n    if i % 1000 == 0: keep.push(p)\nt = 0\nfor k in keep: t += k.link.link.i + k.link.i + k.i\nprint(len(keep), t)', "30 435000")
+t("gc_closure_escapes", 'make mk(i):\n    box = {}\n    make get(): return [i, box["me"] == get]\n    box["me"] = get\n    return get\nlast = None\nfor i in range(15000): last = mk(i)\nprint(last())', "[14999, True]")
+t("free_long_chain", 'class N:\n    make init(self, nx): self.nx = nx\nh = None\nfor i in range(60000): h = N(h)\nh = None\nxs = []\nfor i in range(60000): xs = [xs]\nxs = 0\nmake wrap(f):\n    make g(): return f\n    return g\nfor i in range(30000): h = wrap(h)\nh = 0\nprint("ok")', "ok")
+t("compare_deep", 'xs = []\nys = []\nzs = [1]\nfor i in range(50000):\n    xs = [xs]\n    ys = [ys]\n    zs = [zs]\nprint(xs == ys, xs == zs, contains([ys], xs))', "True False True")
+
+t("global_in_vm", 'score = 0\nlog = []\nmake add(n):\n    global score, log\n    for i in range(3): score += n\n    if n > 1: log = log + [n]\n    return score\nmake late(c):\n    x = 1\n    if c:\n        global score\n        score = 7\n    return x\nprint(add(1), add(2), log, late(True), score)\nmake loopvar():\n    global i\n    for i in range(4): pass\nloopvar()\nprint(i)', "3 9 [2] 1 7\n3")
+t("nonlocal_in_vm", 'make counter():\n    n = 0\n    make inc(k):\n        nonlocal n\n        for i in range(k): n += 1\n        return n\n    return inc\nc = counter()\nc(2)\nprint(c(3), counter()(1))', "5 1")
+t("string_slices_utf8", 's = "가나다abc라마"\nprint(s[2:6], s[::-1], s[1::3], s[-2], s[-3:], s[6:1:-2], s[4], "가"[5:], "가"[0:9])\ntry:\n    print(s[8])\ncatch e:\n    print(e)', "다abc 마라cba다나가 나b마 라 c라마 라b다 b  가\nString index out of range")
+t("min_max_numbers", 'print(min(3, 1, 2), max([1.5, 9, -2]), min("b", "a"), max([[1, 2], [1, 3]]), max(1, True) if False else 0)', '1 9 a [1, 3] 0')
+
 fails = 0
-# 밖으로 나간 클로저 순환은 끝날 때 남는다 (알려진 한계): 값 · 메모리 안전만 본다
-NO_LEAK_CHECK = {"local_class_escapes", "local_class_alias_escapes"}
 for name, code, expect, err, args, err_count in T:
     p = os.path.join(TMP, f"{name}.nova")
     open(p, "w", newline="").write(code + ("" if code.endswith("\n") else "\n"))
-    env = dict(os.environ)
-    if name in NO_LEAK_CHECK:
-        env["ASAN_OPTIONS"] = "detect_leaks=0"
     try:
         r = subprocess.run([BIN, *args, p], capture_output=True, text=True,
-                           encoding="utf-8", timeout=10, env=env)
+                           encoding="utf-8", timeout=10)
         out, se, rc = r.stdout.strip(), r.stderr, r.returncode
     except subprocess.TimeoutExpired:
         out, se, rc = "", "TIMEOUT", -9

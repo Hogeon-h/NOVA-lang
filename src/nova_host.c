@@ -393,3 +393,11 @@ int nova_host_call_numbers(NovaEvaluator* eval, NovaHostFunc* fn,
 void nova_host_set_max_stack(size_t bytes) {
     nova_set_max_stack_bytes(bytes);
 }
+
+int nova_host_collect_garbage(NovaEvaluator* eval) {
+    return eval && eval->globals ? nova_heap_collect(eval->globals->heap) : 0;
+}
+
+void nova_host_set_gc_threshold(NovaEvaluator* eval, int objects) {
+    if (eval && eval->globals) nova_heap_set_threshold(eval->globals->heap, objects);
+}

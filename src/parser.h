@@ -69,6 +69,7 @@ struct NovaExpr {
             const char* name_start;
             int name_length;
             int prop_hint; /* 실행 중 기억: 지난번 찾은 속성 칸 번호 + 1 (0 = 모름). 이름을 확인하고 쓰므로 틀려도 느려질 뿐 */
+            int method_hint; /* 실행 중 기억: 값 종류 * 64 + 내장 메서드 번호 (0 = 모름) */
         } prop;
         struct {
             NovaTokenType op;

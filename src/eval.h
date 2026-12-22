@@ -29,11 +29,20 @@ typedef struct NovaDict NovaDict;
 
 typedef NovaValue (*NovaNativeFn)(NovaEvaluator* eval, int argc, const NovaValue* argv, void* user_data);
 
+/* 순환 참조 수거 (mem.c): 객체 · 클래스 · env 는 evaluator 의 목록에 걸려 있다 */
+typedef struct NovaHeap NovaHeap;
+typedef struct NovaGcLink {
+    struct NovaGcLink* prev; /* 목록에 없으면 NULL */
+    struct NovaGcLink* next;
+    int refs;                /* 수거하는 동안만 씀 */
+} NovaGcLink;
+
 struct NovaList {
     NovaValue* items;
     int count;
     int capacity;
     int ref_count;
+    int gc_refs;     /* 수거하는 동안만 씀 (평소 0) */
 };
 
 /* dict: 넣은 순서를 지키는 해시 테이블. 키는 문자열 · 숫자 · True/False · None */
@@ -45,6 +54,7 @@ struct NovaDict {
     int* index;      /* 해시 칸 → 항목 번호 (-1 = 빈 칸), 크기 index_cap (2 의 거듭제곱) */
     int index_cap;
     int ref_count;
+    int gc_refs;
 };
 
 struct NovaClass {
@@ -54,6 +64,7 @@ struct NovaClass {
     int ref_count;
     NovaClass* base;      /* class B(A): 의 A (없으면 NULL) */
     NovaDict* vars;       /* 클래스 변수 (이름 → 값). 없으면 NULL */
+    NovaGcLink gc;
 };
 
 struct NovaInstance {
@@ -63,6 +74,7 @@ struct NovaInstance {
     int prop_count;
     int prop_capacity;
     int ref_count;
+    NovaGcLink gc;
 };
 
 struct NovaValue {
@@ -91,6 +103,7 @@ struct NovaBoundMethod {
     NovaValue receiver; /* VAL_INSTANCE */
     NovaValue method;   /* VAL_FUNC */
     int ref_count;
+    int gc_refs;
 };
 
 struct NovaEnv {
@@ -117,6 +130,8 @@ struct NovaEnv {
     char** nonlocal_names; /* nonlocal 로 선언한 이름: 대입하면 바깥 함수의 변수를 바꾼다 */
     int* nonlocal_name_lens;
     int nonlocal_count;
+    NovaHeap* heap; /* 이 env 를 만든 evaluator 의 목록 (부모에게서 물려받음) */
+    NovaGcLink gc;
 };
 
 struct NovaEvaluator {

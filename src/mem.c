@@ -2,9 +2,48 @@
 #include "mem.h"
 #include "nova_atomic.h"
 #include <limits.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define NOVA_THREAD_LOCAL __declspec(thread)
+#else
+#define NOVA_THREAD_LOCAL _Thread_local
+#endif
+
+#ifndef NOVA_GC_MIN_THRESHOLD
+#define NOVA_GC_MIN_THRESHOLD 10000
+#endif
+
+struct NovaHeap {
+    NovaGcLink envs, insts, classes; /* 원형 목록의 머리 */
+    int live;      /* 목록에 걸린 것 수 */
+    int threshold; /* live 가 이만큼 되면 자동 수거 (0 = 끔) */
+    int min_threshold;
+    int running;
+};
+
+static void gc_link(NovaHeap* h, NovaGcLink* head, NovaGcLink* l) {
+    l->prev = head;
+    l->next = head->next;
+    head->next->prev = l;
+    head->next = l;
+    h->live++;
+}
+
+static void gc_unlink(NovaHeap* h, NovaGcLink* l) {
+    if (!l->next) return;
+    l->prev->next = l->next;
+    l->next->prev = l->prev;
+    l->prev = l->next = NULL;
+    if (h) h->live--;
+}
+
+static NovaHeap* class_heap(const NovaClass* cls) {
+    return cls && cls->closure ? cls->closure->heap : NULL;
+}
 
 static void nova_class_release(NovaClass* cls) {
     if (!cls || cls->ref_count <= 0) return;
@@ -14,19 +53,27 @@ static void nova_class_release(NovaClass* cls) {
         if (cls->ref_count == 1) nova_env_try_break_cycle(cls->closure);
         return;
     }
+    gc_unlink(class_heap(cls), &cls->gc);
     free(cls->name);
     nova_env_release(cls->closure);
     if (cls->decl) nova_free_stmt((NovaStmt*)cls->decl);
     NovaClass* base = cls->base;
     if (cls->vars) nova_dict_release(cls->vars);
     free(cls);
-    nova_class_release(base);
+    if (base) { /* 길게 이어진 상속도 스택을 안 넘치게 nova_free_value 로 */
+        NovaValue bv;
+        memset(&bv, 0, sizeof bv);
+        bv.kind = VAL_CLASS;
+        bv.as.class_val = base;
+        nova_free_value(&bv);
+    }
 }
 
 static void nova_instance_release(NovaInstance* inst) {
     if (!inst || inst->ref_count <= 0) return;
     inst->ref_count--;
     if (inst->ref_count > 0) return;
+    gc_unlink(class_heap(inst->klass), &inst->gc);
     for (int i = 0; i < inst->prop_count; i++) {
         free(inst->prop_names[i]);
         nova_free_value(&inst->prop_values[i]);
@@ -167,34 +214,91 @@ NovaValue nova_clone_value(NovaValue src) {
     return src;
 }
 
+/* 자료가 아주 깊게 이어져 있으면 (연결 리스트 30만 칸 등) 놓는 일이 그만큼 재귀해서 C 스택이 넘친다.
+   이 깊이를 넘으면 목록에 적어 두었다가 바깥에서 반복문으로 놓는다 */
+#define NOVA_FREE_DEPTH_MAX 100
+static NOVA_THREAD_LOCAL int free_depth;
+static NOVA_THREAD_LOCAL NovaValue* free_later;
+static NOVA_THREAD_LOCAL int free_later_count;
+static NOVA_THREAD_LOCAL int free_later_cap;
+
+static void free_value_now(NovaValue* val) {
+    switch (val->kind) {
+        case VAL_LIST:
+            nova_list_release(val->as.list_val);
+            break;
+        case VAL_FUNC:
+            nova_func_decl_release(val->as.func_val.decl);
+            nova_env_release(val->as.func_val.closure);
+            break;
+        case VAL_CLASS:
+            nova_class_release(val->as.class_val);
+            break;
+        case VAL_INSTANCE:
+            nova_instance_release(val->as.instance_val);
+            break;
+        case VAL_BOUND_METHOD:
+            nova_bound_method_release(val->as.bound_method_val);
+            break;
+        case VAL_DICT:
+            nova_dict_release(val->as.dict_val);
+            break;
+        default:
+            break;
+    }
+}
+
+static void free_value_later(const NovaValue* val) {
+    if (free_later_count == free_later_cap) {
+        if (free_later_cap > INT_MAX / 2) return;
+        int cap = free_later_cap ? free_later_cap * 2 : 64;
+        NovaValue* p = (NovaValue*)realloc(free_later, sizeof(NovaValue) * (size_t)cap);
+        if (!p) return; /* 메모리가 없으면 새는 쪽이 죽는 것보다 낫다 */
+        free_later = p;
+        free_later_cap = cap;
+    }
+    free_later[free_later_count++] = *val;
+}
+
 void nova_free_value(NovaValue* val) {
     if (!val) return;
-    if (val->kind == VAL_STRING) {
-        free(val->as.string_val.chars);
-        val->as.string_val.chars = NULL;
-        val->as.string_val.length = 0;
-    } else if (val->kind == VAL_LIST) {
-        nova_list_release(val->as.list_val);
-        val->as.list_val = NULL;
-    } else if (val->kind == VAL_FUNC) {
-        nova_func_decl_release(val->as.func_val.decl);
-        nova_env_release(val->as.func_val.closure);
-        val->as.func_val.decl = NULL;
-        val->as.func_val.closure = NULL;
-    } else if (val->kind == VAL_CLASS) {
-        nova_class_release(val->as.class_val);
-        val->as.class_val = NULL;
-    } else if (val->kind == VAL_INSTANCE) {
-        nova_instance_release(val->as.instance_val);
-        val->as.instance_val = NULL;
-    } else if (val->kind == VAL_BOUND_METHOD) {
-        nova_bound_method_release(val->as.bound_method_val);
-        val->as.bound_method_val = NULL;
-    } else if (val->kind == VAL_DICT) {
-        nova_dict_release(val->as.dict_val);
-        val->as.dict_val = NULL;
-    }
+    NovaValue v = *val;
     val->kind = VAL_NONE;
+    if (v.kind == VAL_NONE || v.kind == VAL_BOOL || v.kind == VAL_NUMBER || v.kind == VAL_NATIVE_FUNC) return;
+    memset(&val->as, 0, sizeof val->as);
+    if (v.kind == VAL_STRING) {
+        free(v.as.string_val.chars);
+        return;
+    }
+    /* 다른 곳도 들고 있으면 수만 줄인다 (가장 흔한 경우) */
+    if (v.kind == VAL_LIST && v.as.list_val && v.as.list_val->ref_count > 1) {
+        v.as.list_val->ref_count--;
+        return;
+    }
+    if (v.kind == VAL_INSTANCE && v.as.instance_val && v.as.instance_val->ref_count > 1) {
+        v.as.instance_val->ref_count--;
+        return;
+    }
+    if (v.kind == VAL_DICT && v.as.dict_val && v.as.dict_val->ref_count > 1) {
+        v.as.dict_val->ref_count--;
+        return;
+    }
+    if (free_depth >= NOVA_FREE_DEPTH_MAX) {
+        free_value_later(&v);
+        return;
+    }
+    free_depth++;
+    free_value_now(&v);
+    if (free_depth == 1 && free_later) {
+        while (free_later_count > 0) {
+            v = free_later[--free_later_count];
+            free_value_now(&v);
+        }
+        free(free_later);
+        free_later = NULL;
+        free_later_cap = 0;
+    }
+    free_depth--;
 }
 
 NovaList* nova_list_new(int initial_capacity) {
@@ -461,6 +565,7 @@ static void nova_env_dispose(NovaEnv* env) {
     NovaEnv* parent = env->parent;
     env->parent = NULL;
 
+    gc_unlink(env->heap, &env->gc);
     nova_env_clear_entries(env);
     free(env);
 
@@ -829,13 +934,9 @@ void nova_env_recycle(NovaEnv* env) {
         env->const_count = 0;
     }
     if (env->global_names || env->global_name_lens) {
+        /* 배열은 남겨서 다음 호출이 다시 쓴다 */
         for (int i = 0; i < env->global_count; i++) free(env->global_names[i]);
-        free(env->global_names);
-        free(env->global_name_lens);
-        env->global_names = NULL;
-        env->global_name_lens = NULL;
         env->global_count = 0;
-        env->global_capacity = 0;
     }
     if (env->nonlocal_names) nova_env_free_nonlocals(env);
     nova_env_release(parent);
@@ -852,7 +953,290 @@ NovaEnv* nova_env_new(NovaEnv* parent) {
     if (!env) return NULL;
     env->parent = nova_env_retain(parent);
     env->ref_count = 1;
+    env->heap = parent ? parent->heap : NULL;
+    if (env->heap) gc_link(env->heap, &env->heap->envs, &env->gc);
     return env;
+}
+
+/* ---------------- 순환 참조 수거 ----------------
+   참조 카운트만으로는 서로를 가리키는 객체가 안 풀린다. 살아 있는 객체 · 클래스 · env 를 전부 훑어
+   "목록 안에서 온 참조" 를 빼고도 참조가 남는 것 (전역 · 실행 중인 함수 · C 가 들고 있는 값) 과
+   거기서 닿는 것을 빼면, 남는 것은 아무도 못 닿는 순환이다. C 스택에 있는 값도 참조 카운트를 하나 들고
+   있으므로 실행 중 어디서 불러도 안전하다. 순환에는 반드시 객체 · 클래스 · env 중 하나가 끼므로
+   (리스트 · dict 는 고칠 때 복사되어 자기 자신을 못 담는다) 그 셋만 비우면 끊어진다 */
+typedef enum { GC_ENV, GC_INST, GC_CLASS, GC_LIST, GC_DICT, GC_BOUND } GcKind;
+typedef struct {
+    GcKind kind;
+    void* p;
+} GcNode;
+
+typedef struct {
+    NovaHeap* heap;
+    int marking;   /* 0 = 안에서 온 참조 빼기, 1 = 닿는 것 표시 */
+    int failed;
+    GcNode* found; /* 만난 리스트 · dict · 묶인 메서드 */
+    int found_count, found_cap;
+    GcNode* stack;
+    int stack_count;
+} Gc;
+
+#define GC_OF(type, link) ((type*)(void*)((char*)(link) - offsetof(type, gc)))
+#define GC_REACHED (-1)
+
+static void gc_visit(Gc* g, GcKind kind, void* p) {
+    if (!p || g->failed) return;
+    int* refs = NULL;
+    int rc = 0;
+    switch (kind) {
+        case GC_ENV: {
+            NovaEnv* e = (NovaEnv*)p;
+            if (e->heap != g->heap || !e->gc.next) return;
+            refs = &e->gc.refs;
+            break;
+        }
+        case GC_INST: {
+            NovaInstance* o = (NovaInstance*)p;
+            if (class_heap(o->klass) != g->heap || !o->gc.next) return;
+            refs = &o->gc.refs;
+            break;
+        }
+        case GC_CLASS: {
+            NovaClass* c = (NovaClass*)p;
+            if (class_heap(c) != g->heap || !c->gc.next) return;
+            refs = &c->gc.refs;
+            break;
+        }
+        case GC_LIST: refs = &((NovaList*)p)->gc_refs; rc = ((NovaList*)p)->ref_count; break;
+        case GC_DICT: refs = &((NovaDict*)p)->gc_refs; rc = ((NovaDict*)p)->ref_count; break;
+        case GC_BOUND: refs = &((NovaBoundMethod*)p)->gc_refs; rc = ((NovaBoundMethod*)p)->ref_count; break;
+    }
+    if (g->marking) {
+        if (*refs == GC_REACHED) return;
+        *refs = GC_REACHED;
+        g->stack[g->stack_count].kind = kind;
+        g->stack[g->stack_count++].p = p;
+        return;
+    }
+    if (kind >= GC_LIST && *refs == 0) {
+        if (rc <= 0) return;
+        if (g->found_count == g->found_cap) {
+            int cap = g->found_cap ? g->found_cap : 128;
+            if (g->found_cap) cap = g->found_cap > INT_MAX / 2 ? 0 : g->found_cap * 2;
+            GcNode* n = cap ? (GcNode*)realloc(g->found, sizeof(GcNode) * (size_t)cap) : NULL;
+            if (!n) {
+                g->failed = 1;
+                return;
+            }
+            g->found = n;
+            g->found_cap = cap;
+        }
+        g->found[g->found_count].kind = kind;
+        g->found[g->found_count++].p = p;
+        *refs = rc + 1; /* +1: 0 은 "처음 봄" */
+    }
+    if (--*refs < 1) g->failed = 1; /* 참조 수가 안 맞으면 건드리지 않는다 */
+}
+
+static void gc_visit_value(Gc* g, const NovaValue* v) {
+    switch (v->kind) {
+        case VAL_LIST: gc_visit(g, GC_LIST, v->as.list_val); break;
+        case VAL_DICT: gc_visit(g, GC_DICT, v->as.dict_val); break;
+        case VAL_FUNC: gc_visit(g, GC_ENV, v->as.func_val.closure); break;
+        case VAL_CLASS: gc_visit(g, GC_CLASS, v->as.class_val); break;
+        case VAL_INSTANCE: gc_visit(g, GC_INST, v->as.instance_val); break;
+        case VAL_BOUND_METHOD: gc_visit(g, GC_BOUND, v->as.bound_method_val); break;
+        default: break;
+    }
+}
+
+static void gc_children(Gc* g, GcKind kind, void* p) {
+    switch (kind) {
+        case GC_ENV: {
+            NovaEnv* e = (NovaEnv*)p;
+            gc_visit(g, GC_ENV, e->parent);
+            for (int i = 0; i < e->count; i++) gc_visit_value(g, &e->values[i]);
+            break;
+        }
+        case GC_INST: {
+            NovaInstance* o = (NovaInstance*)p;
+            gc_visit(g, GC_CLASS, o->klass);
+            for (int i = 0; i < o->prop_count; i++) gc_visit_value(g, &o->prop_values[i]);
+            break;
+        }
+        case GC_CLASS: {
+            NovaClass* c = (NovaClass*)p;
+            gc_visit(g, GC_ENV, c->closure);
+            gc_visit(g, GC_CLASS, c->base);
+            gc_visit(g, GC_DICT, c->vars);
+            break;
+        }
+        case GC_LIST: {
+            NovaList* l = (NovaList*)p;
+            for (int i = 0; i < l->count; i++) gc_visit_value(g, &l->items[i]);
+            break;
+        }
+        case GC_DICT: {
+            NovaDict* d = (NovaDict*)p;
+            for (int i = 0; i < d->count; i++) gc_visit_value(g, &d->values[i]);
+            break;
+        }
+        case GC_BOUND: {
+            NovaBoundMethod* b = (NovaBoundMethod*)p;
+            gc_visit_value(g, &b->receiver);
+            gc_visit_value(g, &b->method);
+            break;
+        }
+    }
+}
+
+static int* gc_refs_of(GcKind kind, void* p) {
+    return kind == GC_LIST ? &((NovaList*)p)->gc_refs
+         : kind == GC_DICT ? &((NovaDict*)p)->gc_refs : &((NovaBoundMethod*)p)->gc_refs;
+}
+
+#define GC_EACH(head, l) for (NovaGcLink* l = (head).next; l != &(head); l = l->next)
+
+int nova_heap_collect(NovaHeap* heap) {
+    if (!heap || heap->running || heap->live == 0) return 0;
+    heap->running = 1;
+    Gc g;
+    memset(&g, 0, sizeof g);
+    g.heap = heap;
+    int freed = 0;
+
+    GC_EACH(heap->envs, l) l->refs = GC_OF(NovaEnv, l)->ref_count + 1;
+    GC_EACH(heap->insts, l) l->refs = GC_OF(NovaInstance, l)->ref_count + 1;
+    GC_EACH(heap->classes, l) l->refs = GC_OF(NovaClass, l)->ref_count + 1;
+    GC_EACH(heap->envs, l) gc_children(&g, GC_ENV, GC_OF(NovaEnv, l));
+    GC_EACH(heap->insts, l) gc_children(&g, GC_INST, GC_OF(NovaInstance, l));
+    GC_EACH(heap->classes, l) gc_children(&g, GC_CLASS, GC_OF(NovaClass, l));
+    for (int i = 0; i < g.found_count && !g.failed; i++) gc_children(&g, g.found[i].kind, g.found[i].p);
+
+    if (!g.failed) g.stack = (GcNode*)malloc(sizeof(GcNode) * ((size_t)heap->live + (size_t)g.found_count));
+    if (g.stack) {
+        /* 밖에서 (전역의 뿌리 · C) 잡고 있는 것부터 닿는 것을 전부 표시 */
+        g.marking = 1;
+        GC_EACH(heap->envs, l) if (l->refs > 1) gc_visit(&g, GC_ENV, GC_OF(NovaEnv, l));
+        GC_EACH(heap->insts, l) if (l->refs > 1) gc_visit(&g, GC_INST, GC_OF(NovaInstance, l));
+        GC_EACH(heap->classes, l) if (l->refs > 1) gc_visit(&g, GC_CLASS, GC_OF(NovaClass, l));
+        for (int i = 0; i < g.found_count; i++) {
+            if (*gc_refs_of(g.found[i].kind, g.found[i].p) > 1) gc_visit(&g, g.found[i].kind, g.found[i].p);
+        }
+        while (g.stack_count > 0) {
+            GcNode n = g.stack[--g.stack_count];
+            gc_children(&g, n.kind, n.p);
+        }
+    }
+    for (int i = 0; i < g.found_count; i++) *gc_refs_of(g.found[i].kind, g.found[i].p) = 0;
+    free(g.found);
+    if (g.stack) {
+        /* 표시 안 된 것을 하나씩 붙잡아 두고 (비우는 동안 사라지지 않게) 비운 뒤 놓는다 */
+        GC_EACH(heap->envs, l) if (l->refs != GC_REACHED) {
+            NovaEnv* e = GC_OF(NovaEnv, l);
+            e->ref_count++;
+            g.stack[freed].kind = GC_ENV;
+            g.stack[freed++].p = e;
+        }
+        GC_EACH(heap->insts, l) if (l->refs != GC_REACHED) {
+            NovaInstance* o = GC_OF(NovaInstance, l);
+            o->ref_count++;
+            g.stack[freed].kind = GC_INST;
+            g.stack[freed++].p = o;
+        }
+        GC_EACH(heap->classes, l) if (l->refs != GC_REACHED) {
+            NovaClass* c = GC_OF(NovaClass, l);
+            c->ref_count++;
+            g.stack[freed].kind = GC_CLASS;
+            g.stack[freed++].p = c;
+        }
+        for (int i = 0; i < freed; i++) {
+            if (g.stack[i].kind == GC_ENV) {
+                nova_env_clear_entries((NovaEnv*)g.stack[i].p);
+            } else if (g.stack[i].kind == GC_INST) {
+                NovaInstance* o = (NovaInstance*)g.stack[i].p;
+                int n = o->prop_count;
+                o->prop_count = 0;
+                for (int k = 0; k < n; k++) {
+                    free(o->prop_names[k]);
+                    nova_free_value(&o->prop_values[k]);
+                }
+            } else {
+                NovaClass* c = (NovaClass*)g.stack[i].p;
+                NovaDict* vars = c->vars;
+                c->vars = NULL;
+                nova_dict_release(vars);
+            }
+        }
+        for (int i = 0; i < freed; i++) {
+            if (g.stack[i].kind == GC_ENV) nova_env_release((NovaEnv*)g.stack[i].p);
+            else if (g.stack[i].kind == GC_INST) nova_instance_release((NovaInstance*)g.stack[i].p);
+            else nova_class_release((NovaClass*)g.stack[i].p);
+        }
+        free(g.stack);
+    }
+    if (heap->threshold > 0) {
+        int next = heap->live > INT_MAX / 2 ? INT_MAX : heap->live * 2;
+        heap->threshold = next > heap->min_threshold ? next : heap->min_threshold;
+    }
+    heap->running = 0;
+    return freed;
+}
+
+NovaHeap* nova_heap_new(void) {
+    NovaHeap* h = (NovaHeap*)calloc(1, sizeof(NovaHeap));
+    if (!h) return NULL;
+    h->envs.prev = h->envs.next = &h->envs;
+    h->insts.prev = h->insts.next = &h->insts;
+    h->classes.prev = h->classes.next = &h->classes;
+    h->threshold = h->min_threshold = NOVA_GC_MIN_THRESHOLD;
+    return h;
+}
+
+void nova_heap_attach_root(NovaHeap* heap, NovaEnv* globals) {
+    if (!heap || !globals || globals->heap) return;
+    globals->heap = heap;
+    gc_link(heap, &heap->envs, &globals->gc);
+}
+
+void nova_heap_set_threshold(NovaHeap* heap, int objects) {
+    if (!heap) return;
+    heap->threshold = heap->min_threshold = objects > 0 ? objects : 0;
+}
+
+void nova_heap_maybe_collect(NovaHeap* heap) {
+#ifdef NOVA_GC_STRESS /* 시험용: 만들 때마다 수거 */
+    nova_heap_collect(heap);
+#else
+    if (heap && heap->threshold > 0 && heap->live >= heap->threshold) nova_heap_collect(heap);
+#endif
+}
+
+static void gc_detach_all(NovaGcLink* head) {
+    for (NovaGcLink* l = head->next; l != head;) {
+        NovaGcLink* next = l->next;
+        l->prev = l->next = NULL;
+        l = next;
+    }
+}
+
+void nova_heap_free(NovaHeap* heap) {
+    if (!heap) return;
+    nova_heap_collect(heap);
+    GC_EACH(heap->envs, l) GC_OF(NovaEnv, l)->heap = NULL;
+    gc_detach_all(&heap->envs);
+    gc_detach_all(&heap->insts);
+    gc_detach_all(&heap->classes);
+    free(heap);
+}
+
+void nova_gc_track_instance(NovaInstance* inst) {
+    NovaHeap* h = inst ? class_heap(inst->klass) : NULL;
+    if (h) gc_link(h, &h->insts, &inst->gc);
+}
+
+void nova_gc_track_class(NovaClass* cls) {
+    NovaHeap* h = class_heap(cls);
+    if (h) gc_link(h, &h->classes, &cls->gc);
 }
 
 char* nova_dup_n(const char* s, int len) {
