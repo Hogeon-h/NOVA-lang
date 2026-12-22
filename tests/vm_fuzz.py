@@ -39,7 +39,9 @@ class Gen:
         if c < 0.94 and self.funcs:
             f, n = self.r.choice(self.funcs)
             return f"{f}(" + ", ".join(self.expr(scope, 2) for _ in range(n)) + ")"
-        return f"len({self.name(scope)})" if self.r.random() < 0.5 else f"str({self.name(scope)})"
+        a, b = self.name(scope), self.name(scope)
+        return self.r.choice([f"len({a})", f"str({a})", f"abs({a})", f"min({a}, {b})", f"max({a}, {b}, 2)", f"max([{a}, {b}])",
+                              f"round({a}, {b})", f"floor({a} / 3)", f"ceil({a})", f"type({a})", f"min({a})", f"len([{a}, {b}])"])
 
     def expr(self, scope, depth=0):
         if depth > 2 or self.r.random() < 0.35:
@@ -86,7 +88,10 @@ class Gen:
         if c < 0.42:
             return [f"{p}{self.name(scope)}.v = {self.expr(scope)}"]
         if c < 0.45:
-            return [f"{p}push({self.name(scope)}, {self.expr(scope)})"]
+            a = self.name(scope)
+            return [self.r.choice([f"{p}push({a}, {self.expr(scope)})", f"{p}{a}.push({self.expr(scope)})",
+                                   f"{p}{a}.log.push({self.expr(scope)})", f"{p}push({a}.log, {self.name(scope)})",
+                                   f"{p}{a}.push({a})"])]
         if c < 0.47:
             return [f"{p}del {self.name(scope)}[{self.r.choice(['0', '\"a\"', '-1'])}]"]
         if c < 0.49 and in_loop:

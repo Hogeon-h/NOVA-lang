@@ -59,6 +59,8 @@ static void nova_class_release(NovaClass* cls) {
     if (cls->decl) nova_free_stmt((NovaStmt*)cls->decl);
     NovaClass* base = cls->base;
     if (cls->vars) nova_dict_release(cls->vars);
+    for (int i = 0; i < cls->shape_count; i++) free(cls->shape[i]);
+    free(cls->shape);
     free(cls);
     if (base) { /* 길게 이어진 상속도 스택을 안 넘치게 nova_free_value 로 */
         NovaValue bv;
@@ -69,17 +71,96 @@ static void nova_class_release(NovaClass* cls) {
     }
 }
 
+#define NOVA_SHAPE_MAX 64
+
+static size_t instance_props_bytes(int cap) {
+    return (size_t)cap * (sizeof(NovaValue) + sizeof(char*));
+}
+
+/* 객체와 속성 배열 (값들, 그 뒤에 이름들) 을 한 번에 잡는다 */
+NovaInstance* nova_instance_new(NovaClass* cls) {
+    int cap = cls ? cls->prop_guess : 0;
+    NovaInstance* inst = (NovaInstance*)malloc(sizeof(NovaInstance) + instance_props_bytes(cap));
+    if (!inst) return NULL;
+    memset(inst, 0, sizeof *inst);
+    inst->klass = cls;
+    if (cls) cls->ref_count++;
+    inst->ref_count = 1;
+    inst->props_inline = 1;
+    inst->in_shape = cls != NULL;
+    if (cap > 0) {
+        inst->prop_values = (NovaValue*)(void*)(inst + 1);
+        inst->prop_names = (char**)(void*)(inst->prop_values + cap);
+        inst->prop_capacity = cap;
+    }
+    nova_gc_track_instance(inst);
+    return inst;
+}
+
+/* 다음 속성의 이름: 앞서 만든 객체와 같은 순서면 클래스의 것을 같이 쓴다.
+   shape 는 처음부터 그 순서를 따라온 객체만 늘린다 → shape 안의 이름은 서로 다르다 */
+static char* instance_prop_name(NovaInstance* inst, const char* name, int len) {
+    NovaClass* cls = inst->klass;
+    int i = inst->prop_count;
+    if (inst->in_shape && i < cls->shape_count && (int)strlen(cls->shape[i]) == len &&
+        nova_name_same(cls->shape[i], name, len)) return cls->shape[i];
+    char* copy = nova_dup_n(name, len);
+    if (!copy) return NULL;
+    if (inst->in_shape && i == cls->shape_count && i < NOVA_SHAPE_MAX) {
+        char** next = (i & 7) == 0 ? (char**)realloc(cls->shape, sizeof(char*) * (size_t)(i + 8)) : cls->shape;
+        if (next) {
+            cls->shape = next;
+            cls->shape[cls->shape_count++] = copy;
+            return copy;
+        }
+    }
+    inst->in_shape = 0;
+    return copy;
+}
+
+int nova_instance_add_prop(NovaInstance* inst, const char* name, int len, NovaValue val) {
+    int n = inst->prop_count;
+    if (n >= inst->prop_capacity) {
+        if (inst->prop_capacity > INT_MAX / 2) return 0;
+        int cap = inst->prop_capacity > 0 ? inst->prop_capacity * 2 : 8;
+        NovaValue* values = (NovaValue*)malloc(instance_props_bytes(cap));
+        if (!values) return 0;
+        char** names = (char**)(void*)(values + cap);
+        if (n > 0) {
+            memcpy(values, inst->prop_values, sizeof(NovaValue) * (size_t)n);
+            memcpy(names, inst->prop_names, sizeof(char*) * (size_t)n);
+        }
+        if (!inst->props_inline) free(inst->prop_values);
+        inst->prop_values = values;
+        inst->prop_names = names;
+        inst->prop_capacity = cap;
+        inst->props_inline = 0;
+    }
+    char* own = instance_prop_name(inst, name, len);
+    if (!own) return 0;
+    inst->prop_names[n] = own;
+    inst->prop_values[n] = val;
+    inst->prop_count++;
+    return 1;
+}
+
+static void instance_clear_props(NovaInstance* inst) {
+    int n = inst->prop_count;
+    const NovaClass* cls = inst->klass;
+    inst->prop_count = 0;
+    for (int i = 0; i < n; i++) {
+        if (!cls || i >= cls->shape_count || cls->shape[i] != inst->prop_names[i]) free(inst->prop_names[i]);
+        nova_free_value(&inst->prop_values[i]);
+    }
+}
+
 static void nova_instance_release(NovaInstance* inst) {
     if (!inst || inst->ref_count <= 0) return;
     inst->ref_count--;
     if (inst->ref_count > 0) return;
     gc_unlink(class_heap(inst->klass), &inst->gc);
-    for (int i = 0; i < inst->prop_count; i++) {
-        free(inst->prop_names[i]);
-        nova_free_value(&inst->prop_values[i]);
-    }
-    free(inst->prop_names);
-    free(inst->prop_values);
+    instance_clear_props(inst);
+    if (!inst->props_inline) free(inst->prop_values);
     nova_class_release(inst->klass);
     free(inst);
 }
@@ -478,7 +559,7 @@ int nova_env_find_name(const NovaEnv* env, const char* name, int len) {
             if (entry == 0) return -1;
             int index = entry - 1;
             if (env->name_lens[index] == len &&
-                memcmp(env->names[index], name, (size_t)len) == 0) {
+                nova_name_same(env->names[index], name, len)) {
                 return index;
             }
             slot = (slot + 1) & mask;
@@ -487,7 +568,7 @@ int nova_env_find_name(const NovaEnv* env, const char* name, int len) {
     }
     for (int i = 0; i < env->count; i++) {
         if (env->name_lens[i] == len &&
-            memcmp(env->names[i], name, (size_t)len) == 0) {
+            nova_name_same(env->names[i], name, len)) {
             return i;
         }
     }
@@ -925,7 +1006,9 @@ void nova_env_recycle(NovaEnv* env) {
     for (int i = 0; i < count; i++) {
         if (i >= borrowed) free(env->names[i]);
         env->names[i] = NULL;
-        nova_free_value(&env->values[i]);
+        NovaValueKind kind = env->values[i].kind;
+        if (kind == VAL_NONE || kind == VAL_NUMBER || kind == VAL_BOOL) env->values[i].kind = VAL_NONE;
+        else nova_free_value(&env->values[i]);
     }
     if (env->consts) { /* 함수 호출마다 오는 길이라 없는 것은 free 도 부르지 않는다 */
         for (int i = 0; i < env->const_count; i++) free(env->consts[i]);
@@ -1153,13 +1236,7 @@ int nova_heap_collect(NovaHeap* heap) {
             if (g.stack[i].kind == GC_ENV) {
                 nova_env_clear_entries((NovaEnv*)g.stack[i].p);
             } else if (g.stack[i].kind == GC_INST) {
-                NovaInstance* o = (NovaInstance*)g.stack[i].p;
-                int n = o->prop_count;
-                o->prop_count = 0;
-                for (int k = 0; k < n; k++) {
-                    free(o->prop_names[k]);
-                    nova_free_value(&o->prop_values[k]);
-                }
+                instance_clear_props((NovaInstance*)g.stack[i].p);
             } else {
                 NovaClass* c = (NovaClass*)g.stack[i].p;
                 NovaDict* vars = c->vars;
